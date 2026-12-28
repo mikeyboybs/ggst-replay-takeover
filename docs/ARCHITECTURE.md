@@ -1,10 +1,13 @@
 # Architecture
 
 This is an experimental, independently implemented Windows x64 native replay
-tool. Its interoperability profile comes from facts published with the upstream
-`replay-0.2.5` release, which advertises GGST 2.00. The current Steam patch has
-not been verified against this implementation. Matching signatures or passing
-portable tests does not establish game compatibility.
+tool. Its candidate profile targets the Ragna-era Steam build 27060441. World,
+rollback, and replay-reader facts were updated from
+[Sevoii/StriveFrameViewer v1.15](https://github.com/Sevoii/StriveFrameViewer/tree/8560bd7ce2914984503faa42467429f86f5b9f4c),
+commit `8560bd7ce2914984503faa42467429f86f5b9f4c`, and combined with
+replay-takeover bindings researched from WistfulHopes' `replay-0.2.5` release.
+That combination has not been verified in GGST. Matching signatures or passing
+portable tests does not establish compatibility with the current Steam patch.
 
 ## Components
 
@@ -12,14 +15,14 @@ portable tests does not establish game compatibility.
 | --- | --- |
 | `include/takeover/session.hpp`, `src/session.cpp` | Portable command ordering, checkpoint ownership, selected player, pause, and single-step state. |
 | `include/takeover/pattern.hpp`, `src/pattern.cpp` | Signature parsing, unique byte-pattern matching, and signed relative-address resolution. |
-| `native/profile.hpp` | Candidate GGST 2.00 signatures and structure offsets. This is the boundary to update after a game patch. |
+| `native/profile.hpp` | Candidate Ragna / Steam 27060441 world, rollback, and reader facts plus replay-specific bindings. This is the boundary to update after a game patch. |
 | `native/plugin.cpp` | Windows memory checks, native function discovery and hooks, hotkeys, game snapshots, input routing, and diagnostics. |
 | `scripts/Install.ps1`, `scripts/Uninstall.ps1` | Explicit installation ownership and preservation of existing game-directory files. |
 
 The native target builds as `GGSTReplayTakeover.asi`. Ultimate ASI Loader x64
 loads it and calls the exported `InitializeASI` outside the Windows loader lock.
-`DllMain` only records the module handle. Static CRT thread notifications remain enabled. The
-tool does not require the upstream UE4SS replay DLL. Do not run two takeover
+`DllMain` only records the module handle. Static CRT thread notifications remain
+enabled. The tool does not require the upstream UE4SS replay DLL. Do not run two takeover
 implementations together: both may hook the same functions or use the same game
 rollback resources.
 
@@ -36,16 +39,29 @@ must lie in writable executable data. Missing or ambiguous discoveries leave
 the plugin inactive and produce a diagnostic log entry. The hook set is created
 before it is enabled; failed setup removes the hooks created by that attempt.
 
+The save signature includes the actual `0x8760` backup-record stride, rather
+than only its function prologue. This deliberately rejects the older `0x8740`
+layout even when the prologues match. The profile regression suite reproduces
+that collision with synthetic bytes; it does not test a real executable.
+
 Discovery validates addresses, not the semantics of a new game build. A later
 patch may preserve a function signature while changing a structure layout.
 Runtime permission and bounds checks reduce invalid access but cannot prove
 that an accessible address still represents the expected game object.
 
-The mode hook observes the game's common object. The system hook observes the
-controller owner. The match hook advances a lifecycle epoch. Replay commands
-are accepted on the battle owner thread, while the game is foreground, only
-when an eligible replay context is available. Other game modes pass through
-the original functions without checkpoint or input substitution.
+The plugin resolves `GWorld`, follows it to the game-common object, and reads
+the mode there; it no longer hooks the tiny mode getter. An eligible context
+requires replay mode, the world's active game-state pointer to equal the battle
+being updated, and that battle's network flag to be false. The replay peer
+array is resolved directly from its executable reference rather than through
+the former replay-manager getter.
+
+The system hook observes the controller owner. The match hook advances a
+lifecycle epoch. Replay commands are accepted on the atomically established
+battle owner thread, while the game is foreground, only when that eligible
+context is available. Eligibility is rechecked at native input/replay hooks.
+Other game modes pass through the original functions without checkpoint or
+input substitution.
 
 ## Session and checkpoint ownership
 
@@ -64,16 +80,31 @@ makes no memory writes. Its `Backend` interface has two operations:
 - `restore(context)` restores the snapshot and reader heads, or reports failure.
 
 The native backend uses the game's own rollback save/restore functions rather
-than copying the entire engine object. It keeps the bookmark in process memory,
-separate from the game's rolling backup buffer, and tracks replay peer-buffer
-identities before restoration. A checkpoint cannot survive restarting the game
-and is not a portable replay file.
+than copying the entire engine object. The candidate rollback layout has a raw
+backup-buffer pointer at `+0x10`, ring capacity at `+0x8`, and `0x8760` bytes per
+record. Capture uses the last ring slot dynamically instead of assuming slot
+19. It temporarily sets the predecessor index, invokes the save routine, checks
+the resulting index, copies out the bookmark, and restores the prior slot bytes,
+index, and save bookkeeping. The process-local bookmark remains separate from
+the rolling ring.
+
+Restore temporarily places that bookmark in the last slot, calls the native
+rollback routine with its boolean return ABI, and checks both the return value
+and resulting ring index. It preserves the overwritten live slot, resets
+rollback control fields, and restores all six reader heads. The backing buffer,
+capacity, and replay peer-buffer identities must still match. Unused peer
+buffers may be null; their identities are tracked without dereferencing them.
+These layout and side-effect assumptions still require game validation. A
+checkpoint cannot survive restarting the game and is not a portable replay file.
 
 Takeover and retry require a successfully captured checkpoint. Retry retains the
 selected player. Release restores the saved replay first and then returns both
 players to original playback, retaining the bookmark for another attempt.
 Restoration failure clears the checkpoint, input override, pause, and pending
 step. Backend exceptions are treated as operation failure.
+The native hotkey path rejects F6 while a player is selected: F10 must restore
+and release first, so replacement capture cannot silently pair divergent battle
+state with old reader positions.
 
 ## Battle timing and input routing
 

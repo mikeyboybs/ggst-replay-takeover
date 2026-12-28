@@ -2,9 +2,15 @@
 
 The native game acceptance gate is pending. GGST, a Windows game process, a
 controller, and a real replay are not available in the Linux development
-environment. The candidate GGST 2.00 profile must not be described as verified
-support for the current Steam patch on the strength of portable checks or a
-successful Windows compilation.
+environment. The candidate Ragna / Steam build 27060441 profile combines newer
+world, rollback, and reader facts from StriveFrameViewer v1.15 with older
+replay-takeover bindings. It must not be described as verified support for the
+current Steam patch on the strength of portable checks or a successful Windows
+compilation.
+
+A local cross-build produced an actual Windows x64 PE binary before the latest
+profile changes. Windows CI compilation and packaging of the latest revision
+remain pending; neither result would establish native game acceptance.
 
 ## Automated checks
 
@@ -21,8 +27,11 @@ ownership, restoration of a synthetic simulation and all six reader positions,
 P1/P2 selection, retry versus release, capture/restore failure and exceptions,
 lifecycle invalidation, pause, and bounded step consumption. The pattern suite
 covers parsing, match uniqueness, wildcard behavior, and signed relative
-references. These exercise portable behavior with synthetic data, not game ABI
-or native hook behavior.
+references. The third suite, `profile`, reproduces a save-prologue collision
+between the old `0x8740` and candidate `0x8760` record layouts. It checks that the
+full stride-bearing signature accepts the candidate fixture and rejects legacy
+and changed-stride fixtures. All three suites use synthetic data, not real
+game ABI or native hook behavior.
 
 On Windows x64 with Visual Studio 2022 C++ tools:
 
@@ -33,7 +42,7 @@ ctest --test-dir build -C Release --output-on-failure
 powershell -NoProfile -File tests/installer_tests.ps1
 ```
 
-The installer fixtures exercise missing/existing/owned loader cases,
+The six installer fixture scenarios exercise missing/existing/owned loader cases,
 idempotence, changed configuration, unmanaged-file collisions, architecture
 rejection, and invalid manifests. They do not load a DLL or run GGST.
 
@@ -42,8 +51,10 @@ rejection, and invalid manifests. They do not load a DLL or run GGST.
 Before claiming game support, record the Steam game version, executable SHA-256,
 plugin commit, Windows version, ASI loader version, controller type, controller
 bindings, Steam Input setting, and other installed mods. Keep the plugin log
-with each result. Record whether the plugin reached active hooks, waited for a
-mode object, or remained inactive after a discovery failure.
+with each result. Record whether the plugin reached active hooks, waited for an
+eligible offline replay in the active world, or remained inactive after a
+discovery failure. Record the ring capacity and the evidence that the candidate
+`0x8760` layout matches this executable before treating restoration as accepted.
 
 Start with a local/offline replay and one takeover implementation. Do not
 replace a `dinput8.dll` already owned by UE4SS or another mod. Test coexistence
@@ -60,12 +71,12 @@ setup and preserving the other installation.
 | P1 repeatability | Make a different input sequence, press F9, and repeat at least ten times. Both positions, health, resources, round/time state, and opponent input progression must return consistently to the saved point. |
 | P2 takeover | Repeat F6/F8/F9 from both sides of the stage, including a side switch. P2 must receive local input and P1 must retain the recording. Repeat at least ten retries. |
 | Release | After a divergent attempt press F10. The game must restore the bookmark before returning both players to the recording. Subsequent original playback must match the baseline; another takeover/retry may reuse the bookmark. |
-| Save replacement | Attempt F6 while controlling a player, then follow the behavior documented by the current implementation. A replacement must never silently pair a divergent simulation with stale replay readers. Verify a rejected command or deliberate resynchronization. |
+| Save replacement | Attempt F6 while controlling a player. The command must be rejected without changing the active bookmark or takeover. Press F10 to restore and release, then F6 to replace the bookmark. A replacement must never pair divergent simulation with stale replay readers. |
 | Pause and step | Test F3 and F4 before saving, after saving, and during each player's takeover. One F4 press must advance exactly one game frame. Holding F4 must not run freely. F9/F10 while paused must restore successfully and remain paused. Record the visible post-restore frame. |
 | Input focus | Alt-tab during takeover and press the function keys outside the game. Commands must not trigger in another foreground application. Return without a stuck hotkey or unexpected queued command. |
 | Replay lifecycle | Leave replay, reopen the same replay, restart it, load a different replay, change rounds, and use any next/previous sequence controls. Every transition that replaces the replay context must discard the bookmark and input override. F9 must not restore an earlier replay. |
 | Controller lifecycle | Test keyboard, the intended controller, Steam Input on/off as applicable, controller disconnect/reconnect, and the selected local control quadrant. Invalid mapping must produce a diagnostic and relinquish takeover without a stuck mapping flag. |
-| Other modes | Visit menus, training, local versus, and network menus. Confirm no checkpoint capture/restore or live-input substitution occurs there. No network match is needed to verify command rejection. |
+| World and mode isolation | Visit menus, training, local versus, and network menus. Confirm no checkpoint capture/restore or live-input substitution occurs there. The world must identify the exact battle being updated and its network flag must be false before commands are eligible. No network match is needed to verify command rejection. |
 | Failure diagnostics | On a disposable copy, disable the plugin or use a deliberately unmatched signature build. It must remain inactive with a clear log. Do not remove discovery checks to force a new game patch to load. |
 | Mod coexistence | With each intended existing mod, verify startup, function ownership, loader preservation, replay controls, and uninstall. Never run the upstream replay takeover and this takeover simultaneously. Treat collision or changed-byte detection as a failed compatibility result. |
 | Removal | Close the game and uninstall. Only unchanged owned files may be removed. Existing loaders, other mods, logs, modified configuration, game files, and saved replays must remain intact. |

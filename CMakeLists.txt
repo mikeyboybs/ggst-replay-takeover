@@ -17,7 +17,7 @@ else()
 endif()
 
 if(BUILD_TESTING)
-  foreach(suite session pattern)
+  foreach(suite session pattern profile)
     add_executable(${suite}_tests tests/${suite}_tests.cpp)
     target_link_libraries(${suite}_tests PRIVATE takeover_core)
     add_test(NAME ${suite} COMMAND ${suite}_tests)

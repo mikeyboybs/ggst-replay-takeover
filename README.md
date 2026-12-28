@@ -2,7 +2,7 @@
 
 An experimental native replay practice tool for **Guilty Gear Strive on Windows Steam**. Save a position in a replay, control either player with your normal game bindings, and retry that position. Includes pause and single-frame advance.
 
-**Status: implementation and automated tests, awaiting in-game validation.** The initial signature/layout profile comes from the GGST **2.00** interoperability facts exposed by [WistfulHopes' replay-0.2.5 release](https://github.com/WistfulHopes/UE4SSMods/releases/tag/replay-0.2.5). Compatibility with the current Steam patch has **not** been established. Signature checks cannot prove that every internal layout is unchanged. This is a development build, not a verified replacement for the reference mod.
+**Status: implementation and automated tests, awaiting in-game validation.** The current candidate targets the **Ragna patch / Steam build 27060441**, using newer rollback and world-layout facts from [StriveFrameViewer v1.15](https://github.com/Sevoii/StriveFrameViewer/releases/tag/v1.15) together with replay-input bindings researched from [WistfulHopes' replay-0.2.5 release](https://github.com/WistfulHopes/UE4SSMods/releases/tag/replay-0.2.5). Their combined compatibility has **not** been established in-game. This is a development build, not a verified replacement for the reference mod.
 
 ## Controls
 
@@ -68,6 +68,6 @@ The Windows CI package also contains the installer, configuration, and license n
 
 ## Compatibility and provenance
 
-The native adapter permits takeover only in the game's replay mode. It requires every signature to resolve uniquely in executable sections before enabling hooks, validates signed relative references, checks pointer regions and backup-array bounds, and invalidates checkpoints when their context changes. These checks reduce accidental misuse; an actual game test is still required. Online matches and training mode are outside this version's scope.
+The native adapter permits takeover only in the active world's offline replay mode. It requires every signature to resolve uniquely in executable sections before enabling hooks, validates signed relative references, checks pointer regions and backup-buffer bounds, and invalidates checkpoints when their context changes. The save-function signature includes the current `0x8760` slot stride, rejecting the older GGST 2.00 `0x8740` layout. These checks reduce accidental misuse; signatures cannot prove that every other internal layout is unchanged. Online matches and training mode are outside this version's scope.
 
 Inspired by [WistfulHopes/UE4SSMods](https://github.com/WistfulHopes/UE4SSMods) and its Strive frame viewer lineage. This repository contains an original controller and native adapter, not a redistributed upstream mod. See [third-party notices](THIRD_PARTY_NOTICES.md). This project is unofficial and is not affiliated with Arc System Works.

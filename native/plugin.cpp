@@ -25,15 +25,13 @@ using Context = takeover::SessionContext;
 using BattleFn = void (*)(void*, float);
 using ObjectFn = void (*)(void*);
 using InputFn = void (*)(void*, std::uint16_t);
-using ModeFn = int (*)(void*);
 using MappingFn = std::uint16_t (*)(std::uint8_t, std::uint32_t, bool);
-using ManagerFn = Address (*)();
+using RestoreFn = bool (*)(void*);
 
 HMODULE module_handle{};
 std::filesystem::path log_path;
 std::mutex log_mutex;
 std::once_flag initialized;
-std::atomic<Address> common_object{};
 std::atomic<Address> system_object{};
 std::atomic<std::uint64_t> match_epoch{};
 std::uint64_t active_epoch{};
@@ -43,11 +41,12 @@ std::optional<takeover::Command> pending_restore;
 BattleFn original_battle{};
 ObjectFn original_match{}, original_system{}, original_replay{};
 InputFn original_input{};
-ModeFn original_mode{};
 MappingFn map_keys{};
-ObjectFn save_backup{}, restore_backup{};
-ManagerFn get_manager{};
+ObjectFn save_backup{};
+RestoreFn restore_backup{};
+Address replay_peers{};
 Address battle_mapping_flag{};
+Address world_global{};
 
 void log(const std::string& message) {
     std::lock_guard lock(log_mutex);
@@ -170,8 +169,16 @@ struct Image {
     }
 };
 
+Address game_world() {
+    return read<Address>(world_global).value_or(0);
+}
+
+Address game_common() {
+    return read<Address>(game_world() + profile::world_common).value_or(0);
+}
+
 bool in_replay() {
-    auto mode = read<std::uint8_t>(common_object.load(std::memory_order_relaxed) + profile::common_mode);
+    auto mode = read<std::uint8_t>(game_common() + profile::common_mode);
     return mode && *mode == profile::replay_mode;
 }
 
@@ -183,13 +190,14 @@ class NativeBackend final : public takeover::Backend {
     std::array<ReaderHead, 6> heads{};
     std::array<Address, 6> peer_buffers{};
     Address backup_buffer{};
+    std::int32_t backup_slots{};
     std::optional<Context> saved;
 
     std::optional<Address> buffer(const Context& context) const {
-        auto count = read<std::int32_t>(context.rollback + profile::backup_count);
+        auto count = read<std::int32_t>(context.rollback + profile::backup_capacity);
         auto data = read<Address>(context.rollback + profile::backup_data);
-        if (!count || *count < 20 || *count > 256 || !data ||
-            !accessible(*data, profile::backup_stride * 20, true) ||
+        if (!count || *count < 2 || *count > 256 || !data ||
+            !accessible(*data, profile::backup_stride * static_cast<std::size_t>(*count), true) ||
             !accessible(context.rollback + profile::backup_index, sizeof(std::int32_t), true) ||
             !accessible(context.rollback + profile::rollback_frame, sizeof(std::int32_t), true) ||
             !accessible(context.rollback + profile::rollback_total, sizeof(std::int32_t), true))
@@ -215,18 +223,37 @@ public:
         saved.reset();
         auto data = buffer(context);
         if (!in_replay() || !data || !readers(context, false)) return false;
+        const auto slots = *read<std::int32_t>(context.rollback + profile::backup_capacity);
         auto old_index = read<std::int32_t>(context.rollback + profile::backup_index);
         // An unused rollback ring may start at -1 before its first save.
-        if (!old_index || *old_index < -1 || *old_index >= 20) return false;
-        const Address slot = *data + profile::saved_slot * profile::backup_stride;
+        if (!old_index || *old_index < -1 || *old_index >= slots) return false;
+        const Address slot = *data + static_cast<std::size_t>(slots - 1) * profile::backup_stride;
         std::array<std::byte, profile::backup_stride> live_slot{};
         std::memcpy(live_slot.data(), reinterpret_cast<void*>(slot), live_slot.size());
-        if (!write(context.rollback + profile::backup_index, std::int32_t{18})) return false;
-        save_backup(reinterpret_cast<void*>(context.rollback));
+        constexpr std::array<std::size_t, 3> save_fields{
+            profile::save_same_frames, profile::save_half_frames, profile::save_count};
+        std::array<std::int32_t, 3> old_fields{};
+        const auto old_limit = read<std::uint8_t>(context.rollback + profile::save_limit);
+        if (!old_limit || !accessible(context.rollback + profile::save_limit, 1, true)) return false;
+        for (std::size_t i = 0; i < save_fields.size(); ++i) {
+            const auto field = read<std::int32_t>(context.rollback + save_fields[i]);
+            if (!field || !accessible(context.rollback + save_fields[i], sizeof(std::int32_t), true)) return false;
+            old_fields[i] = *field;
+        }
+        if (!write(context.rollback + profile::backup_index, slots - 2)) return false;
+        bool bookkeeping = write(context.rollback + profile::save_limit, std::uint8_t{0});
+        for (const auto offset : save_fields)
+            bookkeeping = write(context.rollback + offset, std::int32_t{0}) && bookkeeping;
+        if (bookkeeping) save_backup(reinterpret_cast<void*>(context.rollback));
+        const auto saved_index = read<std::int32_t>(context.rollback + profile::backup_index);
+        bookkeeping = write(context.rollback + profile::save_limit, *old_limit) && bookkeeping;
+        for (std::size_t i = 0; i < save_fields.size(); ++i)
+            bookkeeping = write(context.rollback + save_fields[i], old_fields[i]) && bookkeeping;
         // Keep the game's normal ring position intact. Own a process-local copy.
         const bool index_restored = write(context.rollback + profile::backup_index, *old_index);
         auto set = read<std::uint8_t>(slot);
-        if (!index_restored || !set || !*set || buffer(context) != data || !readers(context, false)) {
+        if (!index_restored || !bookkeeping || saved_index != slots - 1 || !set || !*set ||
+            buffer(context) != data || !readers(context, false)) {
             if (accessible(slot, live_slot.size(), true))
                 std::memcpy(reinterpret_cast<void*>(slot), live_slot.data(), live_slot.size());
             return false;
@@ -239,6 +266,7 @@ public:
             peer_buffers[i] = *read<Address>(peer);
         }
         backup_buffer = *data;
+        backup_slots = slots;
         saved = context;
         return true;
     }
@@ -246,8 +274,13 @@ public:
     bool restore(const Context& context) override {
         const auto data = buffer(context);
         if (!in_replay() || !saved || *saved != context || !data || *data != backup_buffer ||
+            read<std::int32_t>(context.rollback + profile::backup_capacity) != backup_slots ||
             !readers(context, true)) return false;
-        const Address slot = *data + profile::saved_slot * profile::backup_stride;
+        const auto old_index = read<std::int32_t>(context.rollback + profile::backup_index);
+        const auto old_frame = read<std::int32_t>(context.rollback + profile::rollback_frame);
+        const auto old_total = read<std::int32_t>(context.rollback + profile::rollback_total);
+        if (!old_index || !old_frame || !old_total) return false;
+        const Address slot = *data + static_cast<std::size_t>(backup_slots - 1) * profile::backup_stride;
         std::array<std::byte, profile::backup_stride> live_slot{};
         std::memcpy(live_slot.data(), reinterpret_cast<void*>(slot), live_slot.size());
         std::memcpy(reinterpret_cast<void*>(slot), snapshot.data(), snapshot.size());
@@ -256,15 +289,23 @@ public:
                               write(context.rollback + profile::rollback_total, std::int32_t{0});
         if (!prepared) {
             std::memcpy(reinterpret_cast<void*>(slot), live_slot.data(), live_slot.size());
+            write(context.rollback + profile::backup_index, *old_index);
+            write(context.rollback + profile::rollback_frame, *old_frame);
+            write(context.rollback + profile::rollback_total, *old_total);
             return false;
         }
-        restore_backup(reinterpret_cast<void*>(context.rollback));
+        const bool rollback_applied = restore_backup(reinterpret_cast<void*>(context.rollback));
+        const bool index_matches = read<std::int32_t>(context.rollback + profile::backup_index) == backup_slots - 1;
         // Rollback rewrites its ring. Preserve the live special record, while the
         // independent bookmark remains available for the next retry.
         bool restored = write(context.rollback + profile::rollback_frame, std::int32_t{0});
         restored = write(context.rollback + profile::rollback_total, std::int32_t{0}) && restored;
         if (buffer(context) != data) return false;
         std::memcpy(reinterpret_cast<void*>(slot), live_slot.data(), live_slot.size());
+        if (!rollback_applied || !index_matches) {
+            if (!rollback_applied) write(context.rollback + profile::backup_index, *old_index);
+            return false;
+        }
         if (!readers(context, true)) return false;
         for (std::size_t i = 0; i < heads.size(); ++i)
             restored = write(context.replay + profile::replay_peers + i * profile::peer_stride + profile::read_head, heads[i]) && restored;
@@ -275,21 +316,24 @@ takeover::Session session{backend};
 
 std::optional<Context> current_context(Address battle) {
     if (!in_replay()) return std::nullopt;
+    const auto world_state = read<Address>(game_world() + profile::world_battle);
+    const auto network = read<std::uint8_t>(battle + profile::battle_network);
+    if (!world_state || *world_state != battle || !network || *network != 0) return std::nullopt;
     auto engine = read<Address>(battle + profile::battle_engine);
     auto rollback = read<Address>(battle + profile::battle_rollback);
     auto state = read<Address>(battle + profile::battle_state);
     if (!engine || !rollback || !state || !*engine || !*rollback || !*state ||
         !accessible(*engine + profile::engine_inputs, profile::input_stride * 6)) return std::nullopt;
     auto round = read<std::uint32_t>(*state + profile::round);
-    const Address replay = get_manager();
-    if (!round || replay < 8 || !accessible(replay - 8 + profile::replay_peers, profile::peer_stride * 6))
+    if (!round || !accessible(replay_peers, profile::peer_stride * 6))
         return std::nullopt;
-    return Context{battle, *engine, replay - 8, *rollback, *round};
+    return Context{battle, *engine, replay_peers, *rollback, *round};
 }
 
 bool eligible() {
-    return GetCurrentThreadId() == owner_thread.load() && active_epoch == match_epoch.load() &&
-           session.context() && in_replay();
+    if (GetCurrentThreadId() != owner_thread.load() || active_epoch != match_epoch.load() ||
+        !session.context()) return false;
+    return current_context(session.context()->battle) == session.context();
 }
 
 void report(takeover::Command command) {
@@ -355,13 +399,6 @@ void match_hook(void* object) {
     original_match(object);
 }
 
-int mode_hook(void* object) {
-    const int mode = original_mode(object);
-    const auto previous = common_object.exchange(reinterpret_cast<Address>(object), std::memory_order_relaxed);
-    if (previous != reinterpret_cast<Address>(object)) log("Observed game-mode object");
-    return mode;
-}
-
 void system_hook(void* object) {
     original_system(object);
     system_object.store(reinterpret_cast<Address>(object), std::memory_order_relaxed);
@@ -378,7 +415,7 @@ void input_hook(void* analyzer, std::uint16_t replay_input) {
         original_input(analyzer, replay_input);
         return;
     }
-    auto pad = read<std::uint8_t>(common_object.load() + profile::common_pad);
+    auto pad = read<std::uint8_t>(game_common() + profile::common_pad);
     auto controller = pad && *pad < 4 ? read<Address>(system_object.load() + profile::system_pads + *pad * sizeof(Address)) : std::nullopt;
     auto keys = controller ? read<std::uint32_t>(*controller + profile::pad_keys) : std::nullopt;
     auto old_mapping = read<std::uint8_t>(battle_mapping_flag);
@@ -435,11 +472,19 @@ void install() {
         const Address input = image.find("input", profile::input);
         const Address system = image.find("system", profile::system);
         const Address replay = image.find("replay", profile::replay);
-        const Address mode = image.find("mode", profile::mode);
         map_keys = reinterpret_cast<MappingFn>(image.find("mapping", profile::mapping));
         save_backup = reinterpret_cast<ObjectFn>(image.find("save", profile::save));
-        restore_backup = reinterpret_cast<ObjectFn>(image.find("restore", profile::restore));
-        get_manager = reinterpret_cast<ManagerFn>(image.find("manager", profile::manager));
+        restore_backup = reinterpret_cast<RestoreFn>(image.find("restore", profile::restore));
+        const Address readers_reference = image.find("replay readers", profile::readers);
+        const Address reader_head = image.relative(readers_reference, 0x2F, 0x33);
+        if (reader_head < 8) throw std::runtime_error("Invalid replay-reader global");
+        replay_peers = reader_head - 8;
+        if (!image.contains(replay_peers, IMAGE_SCN_MEM_WRITE) || !accessible(replay_peers, profile::peer_stride * 6, true))
+            throw std::runtime_error("Invalid replay-peer global");
+        const Address world_reference = image.find("world", profile::world);
+        world_global = image.relative(world_reference, 8, 12);
+        if (!image.contains(world_global, IMAGE_SCN_MEM_READ) || !accessible(world_global, sizeof(Address)))
+            throw std::runtime_error("Invalid GWorld global");
         const Address mapping_call = image.find("mapping call", profile::mapping_call);
         const Address mapping_getter = image.relative(mapping_call, 1, 5);
         if (!image.contains(mapping_getter, IMAGE_SCN_MEM_EXECUTE) ||
@@ -454,13 +499,12 @@ void install() {
         if (init != MH_OK && init != MH_ERROR_ALREADY_INITIALIZED)
             throw std::runtime_error("MinHook initialization failed");
         struct Hook { Address target; void* replacement; void** original; };
-        const std::array<Hook, 6> hooks{{
+        const std::array<Hook, 5> hooks{{
             {battle, reinterpret_cast<void*>(&battle_hook), reinterpret_cast<void**>(&original_battle)},
             {match, reinterpret_cast<void*>(&match_hook), reinterpret_cast<void**>(&original_match)},
             {input, reinterpret_cast<void*>(&input_hook), reinterpret_cast<void**>(&original_input)},
             {system, reinterpret_cast<void*>(&system_hook), reinterpret_cast<void**>(&original_system)},
-            {replay, reinterpret_cast<void*>(&replay_hook), reinterpret_cast<void**>(&original_replay)},
-            {mode, reinterpret_cast<void*>(&mode_hook), reinterpret_cast<void**>(&original_mode)}}};
+            {replay, reinterpret_cast<void*>(&replay_hook), reinterpret_cast<void**>(&original_replay)}}};
         std::vector<void*> created;
         try {
             for (const auto& hook : hooks) {
@@ -476,7 +520,7 @@ void install() {
             for (void* target : created) MH_RemoveHook(target);
             throw;
         }
-        log("Hooks installed. Waiting for the game to expose its mode object and an offline replay.");
+        log("Hooks installed. Waiting for an offline replay in the active game world.");
     } catch (const std::exception& error) {
         log(std::string("Plugin inactive: ") + error.what());
     }
