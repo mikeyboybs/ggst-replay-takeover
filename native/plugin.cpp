@@ -1,0 +1,470 @@
+#include <Windows.h>
+#include <MinHook.h>
+
+#include "takeover/pattern.hpp"
+#include "takeover/session.hpp"
+#include "profile.hpp"
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+using Address = std::uintptr_t;
+using Context = takeover::SessionContext;
+using BattleFn = void (*)(void*, float);
+using ObjectFn = void (*)(void*);
+using InputFn = void (*)(void*, std::uint16_t);
+using ModeFn = int (*)(void*);
+using MappingFn = std::uint16_t (*)(std::uint8_t, std::uint32_t, bool);
+using ManagerFn = Address (*)();
+
+HMODULE module_handle{};
+std::filesystem::path log_path;
+std::mutex log_mutex;
+std::once_flag initialized;
+std::atomic<Address> common_object{};
+std::atomic<Address> system_object{};
+std::atomic<std::uint64_t> match_epoch{};
+std::uint64_t active_epoch{};
+DWORD owner_thread{};
+bool tick_allowed = true;
+std::optional<takeover::Command> pending_restore;
+BattleFn original_battle{};
+ObjectFn original_match{}, original_system{}, original_replay{};
+InputFn original_input{};
+ModeFn original_mode{};
+MappingFn map_keys{};
+ObjectFn save_backup{}, restore_backup{};
+ManagerFn get_manager{};
+Address battle_mapping_flag{};
+
+void log(const std::string& message) {
+    std::lock_guard lock(log_mutex);
+    SYSTEMTIME time{};
+    GetLocalTime(&time);
+    std::ofstream file(log_path, std::ios::app);
+    file << time.wHour << ':' << time.wMinute << ':' << time.wSecond << ' ' << message << '\n';
+    const std::string line = "[GGSTReplayTakeover] " + message + "\n";
+    OutputDebugStringA(line.c_str());
+}
+
+// Walk every covered region, including a range crossing a page boundary.
+bool accessible(Address address, std::size_t length, bool write = false) {
+    if (address < 0x10000 || length == 0 || address > std::numeric_limits<Address>::max() - length)
+        return false;
+    const Address end = address + length;
+    while (address < end) {
+        MEMORY_BASIC_INFORMATION region{};
+        if (!VirtualQuery(reinterpret_cast<void*>(address), &region, sizeof(region)) ||
+            region.State != MEM_COMMIT || (region.Protect & (PAGE_GUARD | PAGE_NOACCESS)))
+            return false;
+        const DWORD permissions = region.Protect & 0xFF;
+        const bool writable = permissions == PAGE_READWRITE || permissions == PAGE_WRITECOPY ||
+                              permissions == PAGE_EXECUTE_READWRITE || permissions == PAGE_EXECUTE_WRITECOPY;
+        const bool readable = writable || permissions == PAGE_READONLY || permissions == PAGE_EXECUTE_READ;
+        if (!readable || (write && !writable)) return false;
+        const Address next = reinterpret_cast<Address>(region.BaseAddress) + region.RegionSize;
+        if (next <= address) return false;
+        address = next;
+    }
+    return true;
+}
+
+template<class T> std::optional<T> read(Address address) {
+    if (!accessible(address, sizeof(T))) return std::nullopt;
+    T value{};
+    std::memcpy(&value, reinterpret_cast<void*>(address), sizeof(T));
+    return value;
+}
+
+template<class T> bool write(Address address, const T& value) {
+    if (!accessible(address, sizeof(T), true)) return false;
+    std::memcpy(reinterpret_cast<void*>(address), &value, sizeof(T));
+    return true;
+}
+
+struct Section { std::size_t offset, size; DWORD flags; };
+struct Image {
+    Address base{};
+    std::span<const std::byte> bytes;
+    std::vector<Section> sections;
+
+    Image() {
+        base = reinterpret_cast<Address>(GetModuleHandleW(nullptr));
+        auto dos = read<IMAGE_DOS_HEADER>(base);
+        if (!dos || dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0)
+            throw std::runtime_error("Invalid executable DOS header");
+        auto nt = read<IMAGE_NT_HEADERS64>(base + dos->e_lfanew);
+        if (!nt || nt->Signature != IMAGE_NT_SIGNATURE ||
+            nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+            nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+            throw std::runtime_error("Expected a Windows x64 executable");
+        bytes = {reinterpret_cast<const std::byte*>(base), nt->OptionalHeader.SizeOfImage};
+        const Address table = base + dos->e_lfanew + offsetof(IMAGE_NT_HEADERS64, OptionalHeader) +
+                              nt->FileHeader.SizeOfOptionalHeader;
+        for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+            auto entry = read<IMAGE_SECTION_HEADER>(table + i * sizeof(IMAGE_SECTION_HEADER));
+            if (!entry || entry->VirtualAddress >= bytes.size() ||
+                entry->Misc.VirtualSize > bytes.size() - entry->VirtualAddress)
+                throw std::runtime_error("Invalid PE section bounds");
+            sections.push_back({entry->VirtualAddress, entry->Misc.VirtualSize, entry->Characteristics});
+        }
+        log("Executable image size=" + std::to_string(bytes.size()) +
+            " PE timestamp=" + std::to_string(nt->FileHeader.TimeDateStamp));
+    }
+
+    bool contains(Address address, DWORD required) const {
+        if (address < base) return false;
+        const auto offset = address - base;
+        for (const auto& section : sections)
+            if (offset >= section.offset && offset - section.offset < section.size &&
+                (section.flags & required) == required) return true;
+        return false;
+    }
+
+    Address find(const char* label, std::string_view text) const {
+        const auto pattern = takeover::parse_pattern(text);
+        std::optional<Address> result;
+        for (const auto& section : sections) {
+            if (!(section.flags & IMAGE_SCN_MEM_EXECUTE) || section.size < pattern.size()) continue;
+            if (!accessible(base + section.offset, section.size))
+                throw std::runtime_error("Unreadable executable section");
+            const auto range = bytes.subspan(section.offset, section.size);
+            // unique_match alone deliberately conflates no match and ambiguous.
+            // Count explicitly across sections so ambiguities cannot hide.
+            for (std::size_t offset = 0; offset <= range.size() - pattern.size(); ++offset) {
+                bool matches = true;
+                for (std::size_t j = 0; j < pattern.size(); ++j)
+                    if (pattern[j] != -1 && std::to_integer<int>(range[offset + j]) != pattern[j]) {
+                        matches = false;
+                        break;
+                    }
+                if (!matches) continue;
+                if (result) throw std::runtime_error(std::string("Ambiguous signature: ") + label);
+                result = base + section.offset + offset;
+            }
+        }
+        if (!result) throw std::runtime_error(std::string("Missing signature: ") + label);
+        log(std::string("Resolved ") + label + " RVA=" + std::to_string(*result - base));
+        return *result;
+    }
+
+    Address relative(Address instruction, std::size_t displacement, std::size_t end) const {
+        if (instruction < base || instruction - base >= bytes.size())
+            throw std::runtime_error("Relative instruction outside executable");
+        auto target = takeover::resolve_relative32(bytes, instruction - base + displacement,
+                                                  instruction - base + end);
+        if (!target) throw std::runtime_error("Invalid signed RIP-relative address");
+        return base + *target;
+    }
+};
+
+bool in_replay() {
+    auto mode = read<std::uint8_t>(common_object.load(std::memory_order_relaxed) + profile::common_mode);
+    return mode && *mode == profile::replay_mode;
+}
+
+struct ReaderHead { std::uint32_t cursor{}, count{}, position{}; };
+static_assert(sizeof(ReaderHead) == 12);
+
+class NativeBackend final : public takeover::Backend {
+    std::array<std::byte, profile::backup_stride> snapshot{};
+    std::array<ReaderHead, 6> heads{};
+    std::array<Address, 6> peer_buffers{};
+    Address backup_buffer{};
+    std::optional<Context> saved;
+
+    std::optional<Address> buffer(const Context& context) const {
+        auto count = read<std::int32_t>(context.rollback + profile::backup_count);
+        auto data = read<Address>(context.rollback + profile::backup_data);
+        if (!count || *count < 20 || *count > 256 || !data ||
+            !accessible(*data, profile::backup_stride * 20, true) ||
+            !accessible(context.rollback + profile::backup_index, sizeof(std::int32_t), true) ||
+            !accessible(context.rollback + profile::rollback_frame, sizeof(std::int32_t), true) ||
+            !accessible(context.rollback + profile::rollback_total, sizeof(std::int32_t), true))
+            return std::nullopt;
+        return *data;
+    }
+
+    bool readers(const Context& context, bool verify) {
+        for (std::size_t i = 0; i < heads.size(); ++i) {
+            const Address peer = context.replay + profile::replay_peers + i * profile::peer_stride;
+            auto buffer_pointer = read<Address>(peer);
+            if (!buffer_pointer || !accessible(*buffer_pointer, sizeof(std::uint32_t)) ||
+                !accessible(peer + profile::read_head, sizeof(ReaderHead), true)) return false;
+            if (verify && *buffer_pointer != peer_buffers[i]) return false;
+        }
+        return true;
+    }
+
+public:
+    bool capture(const Context& context) override {
+        saved.reset();
+        auto data = buffer(context);
+        if (!in_replay() || !data || !readers(context, false)) return false;
+        auto old_index = read<std::int32_t>(context.rollback + profile::backup_index);
+        if (!old_index || *old_index < 0 || *old_index >= 20) return false;
+        write(context.rollback + profile::backup_index, std::int32_t{18});
+        save_backup(reinterpret_cast<void*>(context.rollback));
+        // Keep the game's normal ring position intact. Own a process-local copy.
+        write(context.rollback + profile::backup_index, *old_index);
+        const Address slot = *data + profile::saved_slot * profile::backup_stride;
+        auto set = read<std::uint8_t>(slot);
+        if (!set || !*set || buffer(context) != data) return false;
+        std::memcpy(snapshot.data(), reinterpret_cast<void*>(slot), snapshot.size());
+        for (std::size_t i = 0; i < heads.size(); ++i) {
+            const Address peer = context.replay + profile::replay_peers + i * profile::peer_stride;
+            heads[i] = *read<ReaderHead>(peer + profile::read_head);
+            peer_buffers[i] = *read<Address>(peer);
+        }
+        backup_buffer = *data;
+        saved = context;
+        return true;
+    }
+
+    bool restore(const Context& context) override {
+        const auto data = buffer(context);
+        if (!in_replay() || !saved || *saved != context || !data || *data != backup_buffer ||
+            !readers(context, true)) return false;
+        const Address slot = *data + profile::saved_slot * profile::backup_stride;
+        std::array<std::byte, profile::backup_stride> live_slot{};
+        std::memcpy(live_slot.data(), reinterpret_cast<void*>(slot), live_slot.size());
+        std::memcpy(reinterpret_cast<void*>(slot), snapshot.data(), snapshot.size());
+        write(context.rollback + profile::backup_index, std::int32_t{0});
+        write(context.rollback + profile::rollback_frame, std::int32_t{1});
+        write(context.rollback + profile::rollback_total, std::int32_t{0});
+        restore_backup(reinterpret_cast<void*>(context.rollback));
+        // Rollback rewrites its ring. Preserve the live special record, while the
+        // independent bookmark remains available for the next retry.
+        std::memcpy(reinterpret_cast<void*>(slot), live_slot.data(), live_slot.size());
+        write(context.rollback + profile::rollback_frame, std::int32_t{0});
+        write(context.rollback + profile::rollback_total, std::int32_t{0});
+        for (std::size_t i = 0; i < heads.size(); ++i)
+            write(context.replay + profile::replay_peers + i * profile::peer_stride + profile::read_head, heads[i]);
+        return true;
+    }
+} backend;
+takeover::Session session{backend};
+
+std::optional<Context> current_context(Address battle) {
+    if (!in_replay()) return std::nullopt;
+    auto engine = read<Address>(battle + profile::battle_engine);
+    auto rollback = read<Address>(battle + profile::battle_rollback);
+    auto state = read<Address>(battle + profile::battle_state);
+    if (!engine || !rollback || !state || !*engine || !*rollback || !*state ||
+        !accessible(*engine + profile::engine_inputs, profile::input_stride * 6)) return std::nullopt;
+    auto round = read<std::uint32_t>(*state + profile::round);
+    const Address replay = get_manager();
+    if (!round || replay < 8 || !accessible(replay - 8 + profile::replay_peers, profile::peer_stride * 6))
+        return std::nullopt;
+    return Context{battle, *engine, replay - 8, *rollback, *round};
+}
+
+bool eligible() {
+    return GetCurrentThreadId() == owner_thread && active_epoch == match_epoch.load() &&
+           session.context() && in_replay();
+}
+
+void report(takeover::Command command) {
+    const auto result = session.command(command);
+    log("Command=" + std::to_string(static_cast<int>(command)) + " result=" + takeover::to_string(result) +
+        " player=" + takeover::to_string(session.selected()) +
+        " checkpoint=" + (session.has_checkpoint() ? "yes" : "no") +
+        " paused=" + (session.paused() ? "yes" : "no"));
+}
+
+void poll_hotkeys() {
+    static constexpr std::array<int, 8> keys{VK_F10, VK_F9, VK_F6, VK_F7, VK_F8, VK_F3, VK_F4, 0};
+    static constexpr std::array<takeover::Command, 7> commands{
+        takeover::Command::Release, takeover::Command::Retry, takeover::Command::Save,
+        takeover::Command::P1, takeover::Command::P2, takeover::Command::Pause, takeover::Command::Step};
+    static std::array<bool, 7> previous{};
+    DWORD foreground_process{};
+    GetWindowThreadProcessId(GetForegroundWindow(), &foreground_process);
+    const bool focused = foreground_process == GetCurrentProcessId();
+    bool handled = false;
+    for (std::size_t i = 0; i < previous.size(); ++i) {
+        const bool down = (GetAsyncKeyState(keys[i]) & 0x8000) != 0;
+        const bool pressed = down && !previous[i];
+        previous[i] = down;
+        if (!pressed || !focused || handled || !eligible()) continue;
+        handled = true;
+        if ((commands[i] == takeover::Command::Retry || commands[i] == takeover::Command::Release) &&
+            session.has_checkpoint()) pending_restore = commands[i];
+        else report(commands[i]);
+    }
+}
+
+void battle_hook(void* object, float delta) {
+    if (!owner_thread) owner_thread = GetCurrentThreadId();
+    if (GetCurrentThreadId() != owner_thread) { original_battle(object, delta); return; }
+    const auto epoch = match_epoch.load();
+    if (active_epoch != epoch) {
+        session.update_context(std::nullopt);
+        pending_restore.reset();
+        active_epoch = epoch;
+    }
+    const auto context = current_context(reinterpret_cast<Address>(object));
+    if (session.context() != context) {
+        pending_restore.reset();
+        session.update_context(context);
+        log(context ? "Replay context ready; F6 saves a bookmark" : "Replay context left; bookmark discarded");
+    }
+    poll_hotkeys();
+    tick_allowed = !context || session.should_tick();
+    // A retry while paused gets one battle call so restoration happens at the
+    // replay-update boundary, then remains paused.
+    if (pending_restore) tick_allowed = true;
+    if (tick_allowed) original_battle(object, delta);
+}
+
+void match_hook(void* object) {
+    match_epoch.fetch_add(1);
+    original_match(object);
+}
+
+int mode_hook(void* object) {
+    const int mode = original_mode(object);
+    common_object.store(reinterpret_cast<Address>(object), std::memory_order_relaxed);
+    return mode;
+}
+
+void system_hook(void* object) {
+    original_system(object);
+    system_object.store(reinterpret_cast<Address>(object), std::memory_order_relaxed);
+}
+
+void input_hook(void* analyzer, std::uint16_t replay_input) {
+    if (!eligible() || session.selected() == takeover::Player::None) {
+        original_input(analyzer, replay_input);
+        return;
+    }
+    const auto& context = *session.context();
+    const std::size_t slot = session.selected() == takeover::Player::P1 ? 0 : 3;
+    if (reinterpret_cast<Address>(analyzer) != context.engine + profile::engine_inputs + slot * profile::input_stride) {
+        original_input(analyzer, replay_input);
+        return;
+    }
+    auto pad = read<std::uint8_t>(common_object.load() + profile::common_pad);
+    auto controller = pad && *pad < 4 ? read<Address>(system_object.load() + profile::system_pads + *pad * sizeof(Address)) : std::nullopt;
+    auto keys = controller ? read<std::uint32_t>(*controller + profile::pad_keys) : std::nullopt;
+    auto old_mapping = read<std::uint8_t>(battle_mapping_flag);
+    if (!keys || !pad || !old_mapping || !write(battle_mapping_flag, std::uint8_t{1})) {
+        session.update_context(std::nullopt);
+        pending_restore.reset();
+        log("Input mapping unavailable; takeover discarded");
+        original_input(analyzer, replay_input);
+        return;
+    }
+    const auto live_input = map_keys(*pad, *keys, false);
+    write(battle_mapping_flag, *old_mapping);
+    original_input(analyzer, live_input);
+}
+
+void replay_hook(void* object) {
+    if (!eligible()) { original_replay(object); return; }
+    if (!tick_allowed) return;
+    if (session.selected() == takeover::Player::None) original_replay(object);
+    if (pending_restore) {
+        const auto command = *pending_restore;
+        pending_restore.reset();
+        report(command);
+    }
+}
+
+void install() {
+    std::array<wchar_t, 32768> path{};
+    const auto length = GetModuleFileNameW(module_handle, path.data(), static_cast<DWORD>(path.size()));
+    if (!length || length >= path.size()) return;
+    const std::filesystem::path plugin_path{path.data()};
+    log_path = plugin_path.parent_path() / L"GGSTReplayTakeover.log";
+    const auto ini = plugin_path.parent_path() / L"GGSTReplayTakeover.ini";
+    if (!GetPrivateProfileIntW(L"General", L"Enable", 1, ini.c_str())) {
+        log("Disabled in INI; no hooks installed");
+        return;
+    }
+    GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (_wcsicmp(std::filesystem::path(path.data()).filename().c_str(), L"GGST-Win64-Shipping.exe") != 0) {
+        log("Wrong executable; no hooks installed");
+        return;
+    }
+    try {
+        log("Starting 0.1.0 experimental native plugin; profile=" + std::string(profile::name));
+        const Image image;
+        const Address battle = image.find("battle", profile::battle);
+        const Address match = image.find("match", profile::match);
+        const Address input = image.find("input", profile::input);
+        const Address system = image.find("system", profile::system);
+        const Address replay = image.find("replay", profile::replay);
+        const Address mode = image.find("mode", profile::mode);
+        map_keys = reinterpret_cast<MappingFn>(image.find("mapping", profile::mapping));
+        save_backup = reinterpret_cast<ObjectFn>(image.find("save", profile::save));
+        restore_backup = reinterpret_cast<ObjectFn>(image.find("restore", profile::restore));
+        get_manager = reinterpret_cast<ManagerFn>(image.find("manager", profile::manager));
+        const Address mapping_call = image.find("mapping call", profile::mapping_call);
+        const Address mapping_getter = image.relative(mapping_call, 1, 5);
+        if (!image.contains(mapping_getter, IMAGE_SCN_MEM_EXECUTE) ||
+            !accessible(mapping_getter, 7) || *read<std::uint8_t>(mapping_getter) != 0x0F ||
+            *read<std::uint8_t>(mapping_getter + 1) != 0xB6 ||
+            *read<std::uint8_t>(mapping_getter + 2) != 0x05)
+            throw std::runtime_error("Unexpected key-mapping getter instruction");
+        battle_mapping_flag = image.relative(mapping_getter, 3, 7);
+        if (!image.contains(battle_mapping_flag, IMAGE_SCN_MEM_WRITE) || !accessible(battle_mapping_flag, 1, true))
+            throw std::runtime_error("Key-mapping global is not writable executable data");
+        const auto init = MH_Initialize();
+        if (init != MH_OK && init != MH_ERROR_ALREADY_INITIALIZED)
+            throw std::runtime_error("MinHook initialization failed");
+        struct Hook { Address target; void* replacement; void** original; };
+        const std::array<Hook, 6> hooks{{
+            {battle, reinterpret_cast<void*>(&battle_hook), reinterpret_cast<void**>(&original_battle)},
+            {match, reinterpret_cast<void*>(&match_hook), reinterpret_cast<void**>(&original_match)},
+            {input, reinterpret_cast<void*>(&input_hook), reinterpret_cast<void**>(&original_input)},
+            {system, reinterpret_cast<void*>(&system_hook), reinterpret_cast<void**>(&original_system)},
+            {replay, reinterpret_cast<void*>(&replay_hook), reinterpret_cast<void**>(&original_replay)},
+            {mode, reinterpret_cast<void*>(&mode_hook), reinterpret_cast<void**>(&original_mode)}}};
+        std::vector<void*> created;
+        try {
+            for (const auto& hook : hooks) {
+                auto target = reinterpret_cast<void*>(hook.target);
+                if (MH_CreateHook(target, hook.replacement, hook.original) != MH_OK)
+                    throw std::runtime_error("Hook creation failed; another mod may already own this function");
+                created.push_back(target);
+                if (MH_QueueEnableHook(target) != MH_OK) throw std::runtime_error("Cannot queue hook");
+            }
+            if (MH_ApplyQueued() != MH_OK) throw std::runtime_error("Cannot enable hook set");
+        } catch (...) {
+            for (void* target : created) MH_DisableHook(target);
+            for (void* target : created) MH_RemoveHook(target);
+            throw;
+        }
+        log("Hooks installed. Waiting for the game to expose its mode object and an offline replay.");
+    } catch (const std::exception& error) {
+        log(std::string("Plugin inactive: ") + error.what());
+    }
+}
+} // namespace
+
+// Ultimate ASI Loader calls this outside the Windows loader lock.
+extern "C" __declspec(dllexport) void InitializeASI() {
+    std::call_once(initialized, install);
+}
+
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        module_handle = instance;
+        DisableThreadLibraryCalls(instance);
+    }
+    // Hooks live until process exit. Hot unloading is deliberately unsupported.
+    return TRUE;
+}

@@ -1,0 +1,5 @@
+; GGST Replay Takeover. Read next to GGSTReplayTakeover.asi.
+; GGST 2.00 signature profile: provisional until verified in the actual game.
+; Hotkeys: F3 pause, F4 single frame, F6 save, F7 P1, F8 P2, F9 retry, F10 release.
+[General]
+Enable=1

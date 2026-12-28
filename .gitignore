@@ -1,0 +1,7 @@
+/build*/
+/.tools/
+/dist/
+*.log
+*.asi
+*.zip
+*.pdb
