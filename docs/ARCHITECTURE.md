@@ -18,7 +18,7 @@ portable tests does not establish game compatibility.
 
 The native target builds as `GGSTReplayTakeover.asi`. Ultimate ASI Loader x64
 loads it and calls the exported `InitializeASI` outside the Windows loader lock.
-`DllMain` only records the module handle and disables thread notifications. The
+`DllMain` only records the module handle. Static CRT thread notifications remain enabled. The
 tool does not require the upstream UE4SS replay DLL. Do not run two takeover
 implementations together: both may hook the same functions or use the same game
 rollback resources.

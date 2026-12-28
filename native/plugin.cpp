@@ -216,7 +216,8 @@ public:
         auto data = buffer(context);
         if (!in_replay() || !data || !readers(context, false)) return false;
         auto old_index = read<std::int32_t>(context.rollback + profile::backup_index);
-        if (!old_index || *old_index < 0 || *old_index >= 20) return false;
+        // An unused rollback ring may start at -1 before its first save.
+        if (!old_index || *old_index < -1 || *old_index >= 20) return false;
         const Address slot = *data + profile::saved_slot * profile::backup_stride;
         std::array<std::byte, profile::backup_stride> live_slot{};
         std::memcpy(live_slot.data(), reinterpret_cast<void*>(slot), live_slot.size());
@@ -490,7 +491,7 @@ extern "C" __declspec(dllexport) void InitializeASI() {
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         module_handle = instance;
-        DisableThreadLibraryCalls(instance);
+        // Keep CRT thread notifications: Windows builds link the static CRT.
     }
     // Hooks live until process exit. Hot unloading is deliberately unsupported.
     return TRUE;
