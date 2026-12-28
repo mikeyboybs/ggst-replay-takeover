@@ -12,7 +12,7 @@ Open a replay in GGST and keep the game window focused.
 | --- | --- |
 | F3 | Pause / resume simulation |
 | F4 | Advance one simulation frame while paused |
-| F6 | Save a bookmark; clears the selected player |
+| F6 | Save a bookmark before takeover (use F10 before replacing it) |
 | F7 | Take over P1 after saving |
 | F8 | Take over P2 after saving |
 | F9 | Retry the bookmark, keeping your selected player |

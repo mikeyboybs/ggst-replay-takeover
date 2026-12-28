@@ -1,4 +1,4 @@
-#include <Windows.h>
+#include <windows.h>
 #include <MinHook.h>
 
 #include "takeover/pattern.hpp"
@@ -37,7 +37,7 @@ std::atomic<Address> common_object{};
 std::atomic<Address> system_object{};
 std::atomic<std::uint64_t> match_epoch{};
 std::uint64_t active_epoch{};
-DWORD owner_thread{};
+std::atomic<DWORD> owner_thread{};
 bool tick_allowed = true;
 std::optional<takeover::Command> pending_restore;
 BattleFn original_battle{};
@@ -201,7 +201,9 @@ class NativeBackend final : public takeover::Backend {
         for (std::size_t i = 0; i < heads.size(); ++i) {
             const Address peer = context.replay + profile::replay_peers + i * profile::peer_stride;
             auto buffer_pointer = read<Address>(peer);
-            if (!buffer_pointer || !accessible(*buffer_pointer, sizeof(std::uint32_t)) ||
+            // Unused peer buffers may be null. We never dereference them;
+            // their identities, including null, still bind the bookmark.
+            if (!buffer_pointer ||
                 !accessible(peer + profile::read_head, sizeof(ReaderHead), true)) return false;
             if (verify && *buffer_pointer != peer_buffers[i]) return false;
         }
@@ -215,14 +217,21 @@ public:
         if (!in_replay() || !data || !readers(context, false)) return false;
         auto old_index = read<std::int32_t>(context.rollback + profile::backup_index);
         if (!old_index || *old_index < 0 || *old_index >= 20) return false;
-        write(context.rollback + profile::backup_index, std::int32_t{18});
+        const Address slot = *data + profile::saved_slot * profile::backup_stride;
+        std::array<std::byte, profile::backup_stride> live_slot{};
+        std::memcpy(live_slot.data(), reinterpret_cast<void*>(slot), live_slot.size());
+        if (!write(context.rollback + profile::backup_index, std::int32_t{18})) return false;
         save_backup(reinterpret_cast<void*>(context.rollback));
         // Keep the game's normal ring position intact. Own a process-local copy.
-        write(context.rollback + profile::backup_index, *old_index);
-        const Address slot = *data + profile::saved_slot * profile::backup_stride;
+        const bool index_restored = write(context.rollback + profile::backup_index, *old_index);
         auto set = read<std::uint8_t>(slot);
-        if (!set || !*set || buffer(context) != data) return false;
+        if (!index_restored || !set || !*set || buffer(context) != data || !readers(context, false)) {
+            if (accessible(slot, live_slot.size(), true))
+                std::memcpy(reinterpret_cast<void*>(slot), live_slot.data(), live_slot.size());
+            return false;
+        }
         std::memcpy(snapshot.data(), reinterpret_cast<void*>(slot), snapshot.size());
+        std::memcpy(reinterpret_cast<void*>(slot), live_slot.data(), live_slot.size());
         for (std::size_t i = 0; i < heads.size(); ++i) {
             const Address peer = context.replay + profile::replay_peers + i * profile::peer_stride;
             heads[i] = *read<ReaderHead>(peer + profile::read_head);
@@ -241,18 +250,24 @@ public:
         std::array<std::byte, profile::backup_stride> live_slot{};
         std::memcpy(live_slot.data(), reinterpret_cast<void*>(slot), live_slot.size());
         std::memcpy(reinterpret_cast<void*>(slot), snapshot.data(), snapshot.size());
-        write(context.rollback + profile::backup_index, std::int32_t{0});
-        write(context.rollback + profile::rollback_frame, std::int32_t{1});
-        write(context.rollback + profile::rollback_total, std::int32_t{0});
+        const bool prepared = write(context.rollback + profile::backup_index, std::int32_t{0}) &&
+                              write(context.rollback + profile::rollback_frame, std::int32_t{1}) &&
+                              write(context.rollback + profile::rollback_total, std::int32_t{0});
+        if (!prepared) {
+            std::memcpy(reinterpret_cast<void*>(slot), live_slot.data(), live_slot.size());
+            return false;
+        }
         restore_backup(reinterpret_cast<void*>(context.rollback));
         // Rollback rewrites its ring. Preserve the live special record, while the
         // independent bookmark remains available for the next retry.
+        bool restored = write(context.rollback + profile::rollback_frame, std::int32_t{0});
+        restored = write(context.rollback + profile::rollback_total, std::int32_t{0}) && restored;
+        if (buffer(context) != data) return false;
         std::memcpy(reinterpret_cast<void*>(slot), live_slot.data(), live_slot.size());
-        write(context.rollback + profile::rollback_frame, std::int32_t{0});
-        write(context.rollback + profile::rollback_total, std::int32_t{0});
+        if (!readers(context, true)) return false;
         for (std::size_t i = 0; i < heads.size(); ++i)
-            write(context.replay + profile::replay_peers + i * profile::peer_stride + profile::read_head, heads[i]);
-        return true;
+            restored = write(context.replay + profile::replay_peers + i * profile::peer_stride + profile::read_head, heads[i]) && restored;
+        return restored;
     }
 } backend;
 takeover::Session session{backend};
@@ -272,7 +287,7 @@ std::optional<Context> current_context(Address battle) {
 }
 
 bool eligible() {
-    return GetCurrentThreadId() == owner_thread && active_epoch == match_epoch.load() &&
+    return GetCurrentThreadId() == owner_thread.load() && active_epoch == match_epoch.load() &&
            session.context() && in_replay();
 }
 
@@ -300,6 +315,10 @@ void poll_hotkeys() {
         previous[i] = down;
         if (!pressed || !focused || handled || !eligible()) continue;
         handled = true;
+        if (commands[i] == takeover::Command::Save && session.selected() != takeover::Player::None) {
+            log("F6 rejected during takeover; F10 restores and releases before replacing a bookmark");
+            continue;
+        }
         if ((commands[i] == takeover::Command::Retry || commands[i] == takeover::Command::Release) &&
             session.has_checkpoint()) pending_restore = commands[i];
         else report(commands[i]);
@@ -307,8 +326,9 @@ void poll_hotkeys() {
 }
 
 void battle_hook(void* object, float delta) {
-    if (!owner_thread) owner_thread = GetCurrentThreadId();
-    if (GetCurrentThreadId() != owner_thread) { original_battle(object, delta); return; }
+    DWORD unclaimed = 0;
+    owner_thread.compare_exchange_strong(unclaimed, GetCurrentThreadId());
+    if (GetCurrentThreadId() != owner_thread.load()) { original_battle(object, delta); return; }
     const auto epoch = match_epoch.load();
     if (active_epoch != epoch) {
         session.update_context(std::nullopt);
@@ -336,7 +356,8 @@ void match_hook(void* object) {
 
 int mode_hook(void* object) {
     const int mode = original_mode(object);
-    common_object.store(reinterpret_cast<Address>(object), std::memory_order_relaxed);
+    const auto previous = common_object.exchange(reinterpret_cast<Address>(object), std::memory_order_relaxed);
+    if (previous != reinterpret_cast<Address>(object)) log("Observed game-mode object");
     return mode;
 }
 
@@ -368,7 +389,13 @@ void input_hook(void* analyzer, std::uint16_t replay_input) {
         return;
     }
     const auto live_input = map_keys(*pad, *keys, false);
-    write(battle_mapping_flag, *old_mapping);
+    if (!write(battle_mapping_flag, *old_mapping)) {
+        session.update_context(std::nullopt);
+        pending_restore.reset();
+        log("Unable to restore input-mapping flag; takeover discarded");
+        original_input(analyzer, replay_input);
+        return;
+    }
     original_input(analyzer, live_input);
 }
 

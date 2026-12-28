@@ -1,0 +1,85 @@
+# Testing and acceptance
+
+The native game acceptance gate is pending. GGST, a Windows game process, a
+controller, and a real replay are not available in the Linux development
+environment. The candidate GGST 2.00 profile must not be described as verified
+support for the current Steam patch on the strength of portable checks or a
+successful Windows compilation.
+
+## Automated checks
+
+Build and run the portable suites with a C++20 compiler and CMake 3.24 or newer:
+
+```sh
+cmake -S . -B build -DTAKEOVER_BUILD_NATIVE=OFF -DBUILD_TESTING=ON
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+The session suite covers command rejection before replay/save, exact context
+ownership, restoration of a synthetic simulation and all six reader positions,
+P1/P2 selection, retry versus release, capture/restore failure and exceptions,
+lifecycle invalidation, pause, and bounded step consumption. The pattern suite
+covers parsing, match uniqueness, wildcard behavior, and signed relative
+references. These exercise portable behavior with synthetic data, not game ABI
+or native hook behavior.
+
+On Windows x64 with Visual Studio 2022 C++ tools:
+
+```powershell
+cmake -S . -B build -A x64 -DTAKEOVER_BUILD_NATIVE=ON -DBUILD_TESTING=ON
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+powershell -NoProfile -File tests/installer_tests.ps1
+```
+
+The installer fixtures exercise missing/existing/owned loader cases,
+idempotence, changed configuration, unmanaged-file collisions, architecture
+rejection, and invalid manifests. They do not load a DLL or run GGST.
+
+## Record the native environment
+
+Before claiming game support, record the Steam game version, executable SHA-256,
+plugin commit, Windows version, ASI loader version, controller type, controller
+bindings, Steam Input setting, and other installed mods. Keep the plugin log
+with each result. Record whether the plugin reached active hooks, waited for a
+mode object, or remained inactive after a discovery failure.
+
+Start with a local/offline replay and one takeover implementation. Do not
+replace a `dinput8.dll` already owned by UE4SS or another mod. Test coexistence
+only after the clean installation passes, using an explicitly understood loader
+setup and preserving the other installation.
+
+## Required replay scenarios
+
+| Scenario | Procedure and acceptance criterion |
+| --- | --- |
+| Baseline playback | Play the chosen replay without the plugin, then with the plugin and no commands. The match outcome, timing, and displayed inputs must agree. |
+| Command ordering | Before F6, press F7, F8, F9, and F10. Each must be rejected without changing playback, input routing, or game state. Outside replay, all takeover keys must leave normal play unchanged. |
+| P1 takeover | At a stable frame press F6, then F7. P1 must follow local input with the player's existing bindings; P2 must continue the recorded inputs. Test movement, normal attacks, diagonals, and a multi-button action. |
+| P1 repeatability | Make a different input sequence, press F9, and repeat at least ten times. Both positions, health, resources, round/time state, and opponent input progression must return consistently to the saved point. |
+| P2 takeover | Repeat F6/F8/F9 from both sides of the stage, including a side switch. P2 must receive local input and P1 must retain the recording. Repeat at least ten retries. |
+| Release | After a divergent attempt press F10. The game must restore the bookmark before returning both players to the recording. Subsequent original playback must match the baseline; another takeover/retry may reuse the bookmark. |
+| Save replacement | Attempt F6 while controlling a player, then follow the behavior documented by the current implementation. A replacement must never silently pair a divergent simulation with stale replay readers. Verify a rejected command or deliberate resynchronization. |
+| Pause and step | Test F3 and F4 before saving, after saving, and during each player's takeover. One F4 press must advance exactly one game frame. Holding F4 must not run freely. F9/F10 while paused must restore successfully and remain paused. Record the visible post-restore frame. |
+| Input focus | Alt-tab during takeover and press the function keys outside the game. Commands must not trigger in another foreground application. Return without a stuck hotkey or unexpected queued command. |
+| Replay lifecycle | Leave replay, reopen the same replay, restart it, load a different replay, change rounds, and use any next/previous sequence controls. Every transition that replaces the replay context must discard the bookmark and input override. F9 must not restore an earlier replay. |
+| Controller lifecycle | Test keyboard, the intended controller, Steam Input on/off as applicable, controller disconnect/reconnect, and the selected local control quadrant. Invalid mapping must produce a diagnostic and relinquish takeover without a stuck mapping flag. |
+| Other modes | Visit menus, training, local versus, and network menus. Confirm no checkpoint capture/restore or live-input substitution occurs there. No network match is needed to verify command rejection. |
+| Failure diagnostics | On a disposable copy, disable the plugin or use a deliberately unmatched signature build. It must remain inactive with a clear log. Do not remove discovery checks to force a new game patch to load. |
+| Mod coexistence | With each intended existing mod, verify startup, function ownership, loader preservation, replay controls, and uninstall. Never run the upstream replay takeover and this takeover simultaneously. Treat collision or changed-byte detection as a failed compatibility result. |
+| Removal | Close the game and uninstall. Only unchanged owned files may be removed. Existing loaders, other mods, logs, modified configuration, game files, and saved replays must remain intact. |
+
+Capture expected versus observed results for every row. A startup log, passing
+unit suite, working P1 attempt, or successful repeated F9 is insufficient alone:
+both players, opponent input continuation, replay lifecycle, paused restoration,
+and mode isolation must all pass before declaring that executable supported.
+
+## Reporting a failure
+
+Include the executable hash, plugin commit, log, exact hotkey sequence, selected
+player, replay/round transition, and whether the failure reproduced in a clean
+loader setup. Describe visible results separately from hypotheses. A missing
+signature, inaccessible pointer, incorrect input mapping, desynchronized replay,
+and game crash are different failure classes and should not be reported as a
+single generic compatibility failure.
