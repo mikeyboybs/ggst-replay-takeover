@@ -178,4 +178,4 @@ catch {
 }
 Write-Output "Installed GGST Replay Takeover at $bin"
 Write-Output 'Start the game, open an offline replay, then use F6 to save, F7/F8 to take over, and F9 to retry.'
-Write-Output 'The 2.00 signature profile is provisional; consult GGSTReplayTakeover.log for compatibility diagnostics.'
+Write-Output 'The Ragna / Steam build 27060441 profile is provisional; consult GGSTReplayTakeover.log for compatibility diagnostics.'

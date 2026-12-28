@@ -8,9 +8,13 @@ replay-takeover bindings. It must not be described as verified support for the
 current Steam patch on the strength of portable checks or a successful Windows
 compilation.
 
-A local cross-build produced an actual Windows x64 PE binary before the latest
-profile changes. Windows CI compilation and packaging of the latest revision
-remain pending; neither result would establish native game acceptance.
+Code revision `490d7500138a713856e8108816a2de040cc65ce1` passed all three
+C++ suites on Linux and Windows, the six installer scenarios on Windows, and
+native MSVC x64 compilation and ZIP packaging in [GitHub Actions run
+52404332545](https://github.com/mikeyboybs/ggst-replay-takeover/actions/runs/52404332545).
+The same revision also cross-built with llvm-mingw 20261215; its AMD64 PE export,
+runtime imports, archive contents, and packaged installer were checked. These
+are build and synthetic-fixture results; native game acceptance remains pending.
 
 ## Automated checks
 
