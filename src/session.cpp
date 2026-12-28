@@ -18,6 +18,7 @@ void Session::clear() noexcept {
 void Session::update_context(std::optional<SessionContext> context) noexcept {
     if (context && !context->valid()) context.reset();
     if (context_ == context) return;
+    ++context_revision_;
     clear();
     context_ = context;
     last_result_ = Result::ContextChanged;
@@ -25,11 +26,17 @@ void Session::update_context(std::optional<SessionContext> context) noexcept {
 
 Result Session::restore(bool release) {
     if (!checkpoint_) return Result::NoCheckpoint;
+    const auto expected = *context_;
+    const auto revision = context_revision_;
     bool restored = false;
     try {
-        restored = backend_.restore(*context_);
+        restored = backend_.restore(expected);
     } catch (...) {
         // Backend exceptions cannot leave input override armed.
+    }
+    if (context_revision_ != revision || context_ != expected) {
+        clear();
+        return Result::NoReplay;
     }
     step_pending_ = false;
     if (!restored) {
@@ -50,11 +57,18 @@ Result Session::command(Command command) {
         selected_ = Player::None;
         checkpoint_ = false;
         step_pending_ = false;
+        const auto expected = *context_;
+        const auto revision = context_revision_;
+        bool captured = false;
         try {
-            checkpoint_ = backend_.capture(*context_);
+            captured = backend_.capture(expected);
         } catch (...) {
-            checkpoint_ = false;
         }
+        if (context_revision_ != revision || context_ != expected) {
+            clear();
+            return last_result_ = Result::NoReplay;
+        }
+        checkpoint_ = captured;
         result = checkpoint_ ? Result::Applied : Result::CaptureFailed;
         break;
     }

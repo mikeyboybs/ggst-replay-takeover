@@ -3,6 +3,9 @@
 
 #include "takeover/pattern.hpp"
 #include "takeover/session.hpp"
+#include "takeover/replay_guard.hpp"
+#include "takeover/verified_build.hpp"
+#include "executable_hash.hpp"
 #include "profile.hpp"
 
 #include <array>
@@ -34,10 +37,11 @@ std::mutex log_mutex;
 std::once_flag initialized;
 std::atomic<Address> system_object{};
 std::atomic<std::uint64_t> match_epoch{};
-std::uint64_t active_epoch{};
 std::atomic<DWORD> owner_thread{};
 bool tick_allowed = true;
-std::optional<takeover::Command> pending_restore;
+unsigned mutation_depth{}; // owner thread only
+struct PendingRestore { takeover::Command command; std::uint64_t revision; };
+std::optional<PendingRestore> pending_restore;
 BattleFn original_battle{};
 ObjectFn original_match{}, original_system{}, original_replay{};
 InputFn original_input{};
@@ -169,18 +173,50 @@ struct Image {
     }
 };
 
-Address game_world() {
-    return read<Address>(world_global).value_or(0);
+// Each observation follows one world pointer. A second identical observation
+// is required before admitting it; partial or contradictory reads deny access.
+takeover::ReplayEvidence observe_replay(Address battle) {
+    takeover::ReplayEvidence evidence;
+    evidence.epoch = match_epoch.load();
+    evidence.world = read<Address>(world_global).value_or(0);
+    evidence.common = read<Address>(evidence.world + profile::world_common).value_or(0);
+    evidence.world_battle = read<Address>(evidence.world + profile::world_battle).value_or(0);
+    evidence.mode = read<std::uint8_t>(evidence.common + profile::common_mode);
+    evidence.network = read<std::uint8_t>(battle + profile::battle_network);
+    evidence.replay_controller = read<Address>(battle + profile::battle_replay_controller).value_or(0);
+    for (std::size_t i = 0; i < 2; ++i) {
+        const std::size_t peer = i == 0 ? 0 : 3;
+        evidence.peer_operations[i] = read<std::uint32_t>(replay_peers + peer * profile::peer_stride + profile::peer_operation);
+    }
+    const auto engine = read<Address>(battle + profile::battle_engine);
+    const auto rollback = read<Address>(battle + profile::battle_rollback);
+    const auto state = read<Address>(battle + profile::battle_state);
+    const auto round = state ? read<std::uint32_t>(*state + profile::round) : std::nullopt;
+    if (engine && rollback && round && accessible(*engine + profile::engine_inputs, profile::input_stride * 6) &&
+        accessible(replay_peers, profile::peer_stride * 6))
+        evidence.context = Context{battle, *engine, replay_peers, *rollback, *round};
+    return evidence;
 }
 
-Address game_common() {
-    return read<Address>(game_world() + profile::world_common).value_or(0);
+struct Observations { takeover::ReplayEvidence before, after; };
+Observations observe_twice(Address battle) {
+    const auto before = observe_replay(battle);
+    const auto after = observe_replay(battle);
+    return {before, after};
 }
 
-bool in_replay() {
-    auto mode = read<std::uint8_t>(game_common() + profile::common_mode);
-    return mode && *mode == profile::replay_mode;
-}
+// Engine calls may reenter any hook. Nested hooks always pass through, never
+// executing takeover, pause, commands, or another engine mutation.
+class EngineMutation {
+public:
+    EngineMutation() { ++mutation_depth; }
+    ~EngineMutation() { --mutation_depth; }
+    EngineMutation(const EngineMutation&) = delete;
+    EngineMutation& operator=(const EngineMutation&) = delete;
+};
+
+bool operation_allowed(const Context& expected);
+void invalidate_replay();
 
 struct ReaderHead { std::uint32_t cursor{}, count{}, position{}; };
 static_assert(sizeof(ReaderHead) == 12);
@@ -221,8 +257,10 @@ class NativeBackend final : public takeover::Backend {
 public:
     bool capture(const Context& context) override {
         saved.reset();
+        if (!operation_allowed(context)) return false;
+        const EngineMutation mutation;
         auto data = buffer(context);
-        if (!in_replay() || !data || !readers(context, false)) return false;
+        if (!data || !readers(context, false)) return false;
         const auto slots = *read<std::int32_t>(context.rollback + profile::backup_capacity);
         auto old_index = read<std::int32_t>(context.rollback + profile::backup_index);
         // An unused rollback ring may start at -1 before its first save.
@@ -240,11 +278,16 @@ public:
             if (!field || !accessible(context.rollback + save_fields[i], sizeof(std::int32_t), true)) return false;
             old_fields[i] = *field;
         }
-        if (!write(context.rollback + profile::backup_index, slots - 2)) return false;
+        if (!operation_allowed(context) || !write(context.rollback + profile::backup_index, slots - 2)) return false;
         bool bookkeeping = write(context.rollback + profile::save_limit, std::uint8_t{0});
         for (const auto offset : save_fields)
             bookkeeping = write(context.rollback + offset, std::int32_t{0}) && bookkeeping;
-        if (bookkeeping) save_backup(reinterpret_cast<void*>(context.rollback));
+        if (bookkeeping && operation_allowed(context)) save_backup(reinterpret_cast<void*>(context.rollback));
+        else bookkeeping = false;
+        const bool still_allowed = operation_allowed(context);
+        // A callback may have replaced the rollback owner. Never write even
+        // cleanup bytes into an object whose replay ownership was revoked.
+        if (!still_allowed) return false;
         const auto saved_index = read<std::int32_t>(context.rollback + profile::backup_index);
         bookkeeping = write(context.rollback + profile::save_limit, *old_limit) && bookkeeping;
         for (std::size_t i = 0; i < save_fields.size(); ++i)
@@ -252,7 +295,7 @@ public:
         // Keep the game's normal ring position intact. Own a process-local copy.
         const bool index_restored = write(context.rollback + profile::backup_index, *old_index);
         auto set = read<std::uint8_t>(slot);
-        if (!index_restored || !bookkeeping || saved_index != slots - 1 || !set || !*set ||
+        if (!still_allowed || !index_restored || !bookkeeping || saved_index != slots - 1 || !set || !*set ||
             buffer(context) != data || !readers(context, false)) {
             if (accessible(slot, live_slot.size(), true))
                 std::memcpy(reinterpret_cast<void*>(slot), live_slot.data(), live_slot.size());
@@ -272,8 +315,10 @@ public:
     }
 
     bool restore(const Context& context) override {
+        if (!operation_allowed(context)) return false;
+        const EngineMutation mutation;
         const auto data = buffer(context);
-        if (!in_replay() || !saved || *saved != context || !data || *data != backup_buffer ||
+        if (!saved || *saved != context || !data || *data != backup_buffer ||
             read<std::int32_t>(context.rollback + profile::backup_capacity) != backup_slots ||
             !readers(context, true)) return false;
         const auto old_index = read<std::int32_t>(context.rollback + profile::backup_index);
@@ -283,10 +328,12 @@ public:
         const Address slot = *data + static_cast<std::size_t>(backup_slots - 1) * profile::backup_stride;
         std::array<std::byte, profile::backup_stride> live_slot{};
         std::memcpy(live_slot.data(), reinterpret_cast<void*>(slot), live_slot.size());
+        if (!operation_allowed(context)) return false;
         std::memcpy(reinterpret_cast<void*>(slot), snapshot.data(), snapshot.size());
         const bool prepared = write(context.rollback + profile::backup_index, std::int32_t{0}) &&
                               write(context.rollback + profile::rollback_frame, std::int32_t{1}) &&
                               write(context.rollback + profile::rollback_total, std::int32_t{0});
+        if (!operation_allowed(context)) return false;
         if (!prepared) {
             std::memcpy(reinterpret_cast<void*>(slot), live_slot.data(), live_slot.size());
             write(context.rollback + profile::backup_index, *old_index);
@@ -295,6 +342,8 @@ public:
             return false;
         }
         const bool rollback_applied = restore_backup(reinterpret_cast<void*>(context.rollback));
+        const bool still_allowed = operation_allowed(context);
+        if (!still_allowed) return false;
         const bool index_matches = read<std::int32_t>(context.rollback + profile::backup_index) == backup_slots - 1;
         // Rollback rewrites its ring. Preserve the live special record, while the
         // independent bookmark remains available for the next retry.
@@ -302,42 +351,50 @@ public:
         restored = write(context.rollback + profile::rollback_total, std::int32_t{0}) && restored;
         if (buffer(context) != data) return false;
         std::memcpy(reinterpret_cast<void*>(slot), live_slot.data(), live_slot.size());
-        if (!rollback_applied || !index_matches) {
+        if (!still_allowed || !rollback_applied || !index_matches) {
             if (!rollback_applied) write(context.rollback + profile::backup_index, *old_index);
             return false;
         }
         if (!readers(context, true)) return false;
-        for (std::size_t i = 0; i < heads.size(); ++i)
+        for (std::size_t i = 0; i < heads.size(); ++i) {
+            if (!operation_allowed(context)) return false;
             restored = write(context.replay + profile::replay_peers + i * profile::peer_stride + profile::read_head, heads[i]) && restored;
+        }
         return restored;
     }
 } backend;
 takeover::Session session{backend};
+takeover::ReplayGuard replay_guard{session};
 
-std::optional<Context> current_context(Address battle) {
-    if (!in_replay()) return std::nullopt;
-    const auto world_state = read<Address>(game_world() + profile::world_battle);
-    const auto network = read<std::uint8_t>(battle + profile::battle_network);
-    if (!world_state || *world_state != battle || !network || *network != 0) return std::nullopt;
-    auto engine = read<Address>(battle + profile::battle_engine);
-    auto rollback = read<Address>(battle + profile::battle_rollback);
-    auto state = read<Address>(battle + profile::battle_state);
-    if (!engine || !rollback || !state || !*engine || !*rollback || !*state ||
-        !accessible(*engine + profile::engine_inputs, profile::input_stride * 6)) return std::nullopt;
-    auto round = read<std::uint32_t>(*state + profile::round);
-    if (!round || !accessible(replay_peers, profile::peer_stride * 6))
-        return std::nullopt;
-    return Context{battle, *engine, replay_peers, *rollback, *round};
+void invalidate_replay() {
+    replay_guard.reset();
+    pending_restore.reset();
+    tick_allowed = true;
+}
+
+bool operation_allowed(const Context& expected) {
+    if (GetCurrentThreadId() != owner_thread.load()) return false;
+    const auto observations = observe_twice(expected.battle);
+    if (!replay_guard.evidence() || *replay_guard.evidence() != observations.before ||
+        !takeover::allows(expected, observations.before, observations.after)) {
+        invalidate_replay();
+        return false;
+    }
+    return true;
 }
 
 bool eligible() {
-    if (GetCurrentThreadId() != owner_thread.load() || active_epoch != match_epoch.load() ||
-        !session.context()) return false;
-    return current_context(session.context()->battle) == session.context();
+    if (GetCurrentThreadId() != owner_thread.load() || mutation_depth != 0 || !session.context()) return false;
+    const auto expected = *session.context();
+    return operation_allowed(expected);
 }
 
 void report(takeover::Command command) {
-    const auto result = session.command(command);
+    if (!eligible()) return;
+    const auto observations = observe_twice(session.context()->battle);
+    const auto revision = replay_guard.revision();
+    const auto result = replay_guard.command(command, observations.before, observations.after);
+    if (revision != replay_guard.revision()) pending_restore.reset();
     log("Command=" + std::to_string(static_cast<int>(command)) + " result=" + takeover::to_string(result) +
         " player=" + takeover::to_string(session.selected()) +
         " checkpoint=" + (session.has_checkpoint() ? "yes" : "no") +
@@ -365,7 +422,7 @@ void poll_hotkeys() {
             continue;
         }
         if ((commands[i] == takeover::Command::Retry || commands[i] == takeover::Command::Release) &&
-            session.has_checkpoint()) pending_restore = commands[i];
+            session.has_checkpoint()) pending_restore = PendingRestore{commands[i], replay_guard.revision()};
         else report(commands[i]);
     }
 }
@@ -373,24 +430,27 @@ void poll_hotkeys() {
 void battle_hook(void* object, float delta) {
     DWORD unclaimed = 0;
     owner_thread.compare_exchange_strong(unclaimed, GetCurrentThreadId());
-    if (GetCurrentThreadId() != owner_thread.load()) { original_battle(object, delta); return; }
-    const auto epoch = match_epoch.load();
-    if (active_epoch != epoch) {
-        session.update_context(std::nullopt);
+    if (GetCurrentThreadId() != owner_thread.load() || mutation_depth != 0) { original_battle(object, delta); return; }
+    const auto observations = observe_twice(reinterpret_cast<Address>(object));
+    const auto revision = replay_guard.revision();
+    const bool was_admitted = replay_guard.evidence().has_value();
+    const bool admitted = replay_guard.refresh(observations.before, observations.after);
+    if (revision != replay_guard.revision()) {
         pending_restore.reset();
-        active_epoch = epoch;
-    }
-    const auto context = current_context(reinterpret_cast<Address>(object));
-    if (session.context() != context) {
-        pending_restore.reset();
-        session.update_context(context);
-        log(context ? "Replay context ready; F6 saves a bookmark" : "Replay context left; bookmark discarded");
+        tick_allowed = true;
+        if (admitted || was_admitted)
+            log(admitted ? "Replay permit ready; F6 saves a bookmark" : "Replay permit lost; all takeover state discarded");
     }
     poll_hotkeys();
-    tick_allowed = !context || session.should_tick();
+    if (!eligible()) { original_battle(object, delta); return; }
+    const auto decision = observe_twice(reinterpret_cast<Address>(object));
+    const auto decision_revision = replay_guard.revision();
+    tick_allowed = replay_guard.should_tick(decision.before, decision.after);
+    if (decision_revision != replay_guard.revision()) pending_restore.reset();
     // A retry while paused gets one battle call so restoration happens at the
     // replay-update boundary, then remains paused.
-    if (pending_restore) tick_allowed = true;
+    if (pending_restore && pending_restore->revision == replay_guard.revision()) tick_allowed = true;
+    if (!eligible()) { original_battle(object, delta); return; }
     if (tick_allowed) original_battle(object, delta);
 }
 
@@ -409,28 +469,39 @@ void input_hook(void* analyzer, std::uint16_t replay_input) {
         original_input(analyzer, replay_input);
         return;
     }
-    const auto& context = *session.context();
+    const auto context = *session.context();
     const std::size_t slot = session.selected() == takeover::Player::P1 ? 0 : 3;
     if (reinterpret_cast<Address>(analyzer) != context.engine + profile::engine_inputs + slot * profile::input_stride) {
         original_input(analyzer, replay_input);
         return;
     }
-    auto pad = read<std::uint8_t>(game_common() + profile::common_pad);
+    const auto common = replay_guard.evidence()->common;
+    auto pad = read<std::uint8_t>(common + profile::common_pad);
     auto controller = pad && *pad < 4 ? read<Address>(system_object.load() + profile::system_pads + *pad * sizeof(Address)) : std::nullopt;
     auto keys = controller ? read<std::uint32_t>(*controller + profile::pad_keys) : std::nullopt;
     auto old_mapping = read<std::uint8_t>(battle_mapping_flag);
-    if (!keys || !pad || !old_mapping || !write(battle_mapping_flag, std::uint8_t{1})) {
-        session.update_context(std::nullopt);
-        pending_restore.reset();
+    if (!keys || !pad || !old_mapping || !eligible()) {
+        invalidate_replay();
         log("Input mapping unavailable; takeover discarded");
         original_input(analyzer, replay_input);
         return;
     }
-    const auto live_input = map_keys(*pad, *keys, false);
-    if (!write(battle_mapping_flag, *old_mapping)) {
-        session.update_context(std::nullopt);
-        pending_restore.reset();
-        log("Unable to restore input-mapping flag; takeover discarded");
+    std::uint16_t live_input{};
+    bool mapping_restored = false;
+    {
+        const EngineMutation mutation;
+        if (!write(battle_mapping_flag, std::uint8_t{1})) {
+            invalidate_replay();
+            original_input(analyzer, replay_input);
+            return;
+        }
+        live_input = map_keys(*pad, *keys, false);
+        // Cleanup the temporary flag even if mapping changed the game context.
+        mapping_restored = write(battle_mapping_flag, *old_mapping);
+    }
+    if (!mapping_restored || !eligible()) {
+        invalidate_replay();
+        log("Replay permit revoked or input-mapping cleanup failed; original input retained");
         original_input(analyzer, replay_input);
         return;
     }
@@ -439,12 +510,18 @@ void input_hook(void* analyzer, std::uint16_t replay_input) {
 
 void replay_hook(void* object) {
     if (!eligible()) { original_replay(object); return; }
+    if (reinterpret_cast<Address>(object) != replay_guard.evidence()->replay_controller) {
+        invalidate_replay();
+        original_replay(object);
+        return;
+    }
     if (!tick_allowed) return;
     if (session.selected() == takeover::Player::None) original_replay(object);
+    if (!eligible()) return;
     if (pending_restore) {
         const auto command = *pending_restore;
         pending_restore.reset();
-        report(command);
+        if (command.revision == replay_guard.revision()) report(command.command);
     }
 }
 
@@ -465,7 +542,12 @@ void install() {
         return;
     }
     try {
-        log("Starting 0.1.0 experimental native plugin; profile=" + std::string(profile::name));
+        log("Starting 0.2.0 replay-only plugin; profile=" + std::string(profile::name));
+        const auto digest = takeover::hash_running_executable();
+        if (!digest || !takeover::is_verified_build(*digest)) {
+            log("Native runtime locked: executable has no verified replay-to-live exclusion evidence. SHA256=" + digest.value_or("unavailable"));
+            return;
+        }
         const Image image;
         const Address battle = image.find("battle", profile::battle);
         const Address match = image.find("match", profile::match);

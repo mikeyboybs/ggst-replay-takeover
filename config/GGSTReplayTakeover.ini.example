@@ -1,5 +1,6 @@
 ; GGST Replay Takeover. Read next to GGSTReplayTakeover.asi.
 ; Ragna / Steam build 27060441 candidate: actual game validation is pending.
+; No executable builds are approved yet. Enable cannot override the native lock.
 ; Hotkeys: F3 pause, F4 single frame, F6 save, F7 P1, F8 P2, F9 retry, F10 release.
 [General]
 Enable=1

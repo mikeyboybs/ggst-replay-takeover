@@ -68,6 +68,7 @@ private:
     bool paused_{};
     bool step_pending_{};
     Result last_result_{Result::None};
+    std::uint64_t context_revision_{};
 };
 
 [[nodiscard]] const char* to_string(Result result) noexcept;

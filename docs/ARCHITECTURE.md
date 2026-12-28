@@ -7,7 +7,9 @@ rollback, and replay-reader facts were updated from
 commit `8560bd7ce2914984503faa42467429f86f5b9f4c`, and combined with
 replay-takeover bindings researched from WistfulHopes' `replay-0.2.5` release.
 That combination has not been verified in GGST. Matching signatures or passing
-portable tests does not establish compatibility with the current Steam patch.
+portable tests does not establish compatibility or exclusion of live matches.
+The exact executable SHA-256 catalog, `approved_builds()`, is currently empty:
+the distributed ASI installs no game hooks for any executable.
 
 ## Components
 
@@ -15,8 +17,10 @@ portable tests does not establish compatibility with the current Steam patch.
 | --- | --- |
 | `include/takeover/session.hpp`, `src/session.cpp` | Portable command ordering, checkpoint ownership, selected player, pause, and single-step state. |
 | `include/takeover/pattern.hpp`, `src/pattern.cpp` | Signature parsing, unique byte-pattern matching, and signed relative-address resolution. |
+| `include/takeover/replay_guard.hpp`, `src/replay_guard.cpp` | Paired replay evidence, invalidation, and authorization for commands and simulation suppression. |
+| `include/takeover/verified_build.hpp`, `src/verified_build.cpp` | Exact executable admission and the deliberately empty production catalog. |
 | `native/profile.hpp` | Candidate Ragna / Steam 27060441 world, rollback, and reader facts plus replay-specific bindings. This is the boundary to update after a game patch. |
-| `native/plugin.cpp` | Windows memory checks, native function discovery and hooks, hotkeys, game snapshots, input routing, and diagnostics. |
+| `native/plugin.cpp`, `native/executable_hash.cpp` | Windows executable hashing, memory checks, guarded hooks, hotkeys, game snapshots, input routing, and diagnostics. |
 | `scripts/Install.ps1`, `scripts/Uninstall.ps1` | Explicit installation ownership and preservation of existing game-directory files. |
 
 The native target builds as `GGSTReplayTakeover.asi`. Ultimate ASI Loader x64
@@ -30,14 +34,21 @@ MinHook supplies x64 detours and is fetched at a pinned source revision during
 the Windows build. Its license notices accompany binary packages. No upstream
 replay-mod source or game executable is bundled here.
 
-## Discovery and activation
+## Executable approval and discovery
 
-Initialization checks the executable filename and x64 PE headers. Each required
-function signature must match exactly once across executable sections. Relative
-references use signed 32-bit displacement decoding, and the input-mapping global
-must lie in writable executable data. Missing or ambiguous discoveries leave
-the plugin inactive and produce a diagnostic log entry. The hook set is created
-before it is enabled; failed setup removes the hooks created by that attempt.
+Initialization checks the executable and hashes its file with SHA-256 before
+installing hooks. Only an exact hash in the compiled approval catalog can
+proceed. The empty catalog therefore leaves all current installations inactive,
+with a diagnostic hash and rejection reason. INI settings cannot add approval,
+ignore a mismatch, or bypass this boundary. A game update requires a separately
+validated catalog entry; matching filenames or Steam version labels do not
+authorize it.
+
+For an admitted executable, each required function signature must match exactly
+once across executable sections. Relative references use signed 32-bit decoding,
+and memory ranges and global locations must validate. Missing or ambiguous
+discovery leaves the plugin inactive. The hook set is created before it is
+enabled; failed setup removes hooks created by that attempt.
 
 The save signature includes the actual `0x8760` backup-record stride, rather
 than only its function prologue. This deliberately rejects the older `0x8740`
@@ -49,23 +60,44 @@ patch may preserve a function signature while changing a structure layout.
 Runtime permission and bounds checks reduce invalid access but cannot prove
 that an accessible address still represents the expected game object.
 
-The plugin resolves `GWorld`, follows it to the game-common object, and reads
-the mode there; it no longer hooks the tiny mode getter. An eligible context
-requires replay mode, the world's active game-state pointer to equal the battle
-being updated, and that battle's network flag to be false. The replay peer
-array is resolved directly from its executable reference rather than through
-the former replay-manager getter.
+## Replay permits
 
-The system hook observes the controller owner. The match hook advances a
-lifecycle epoch. Replay commands are accepted on the atomically established
-battle owner thread, while the game is foreground, only when that eligible
-context is available. Eligibility is rechecked at native input/replay hooks.
-Other game modes pass through the original functions without checkpoint or
-input substitution.
+Every feature requires a fresh replay permit on the established battle thread.
+Paired observations must agree on the same world, game-common object, active
+battle, engine, rollback owner, round, replay manager, and lifecycle epoch.
+`GWorld` supplies the world; the world's game-state pointer must identify the
+exact battle being updated. The mode must equal replay (`0x17`), the network
+flag must be readable and false, and the battle's replay-manager pointer at
+`+0xC70` must be present. Replay callbacks must identify that exact manager.
+
+The global replay peer array is resolved from an executable reference. Both
+active peers, 0 and 3, must positively report `READ_ONCE` (2) or `READ_LOOP` (3)
+at `OperationType +0x20`. Recording (`WRITE`, 1), network operations (4 or 5),
+missing fields, inconsistent observations, and all other values deny a permit.
+Network false alone never establishes replay activity. Local live matches and
+training are denied as well as online matches.
+
+The same boundary covers pause, step, capture, restore, input substitution, and
+replay-update suppression. Backends check the expected permit before mutation;
+hooks check again after calls into game code. A mutation-depth guard makes
+nested callbacks pass through without starting another mod operation. Temporary
+changes already made, such as the input-mapping flag, are cleaned up before
+the operation is abandoned.
+
+Permit loss clears the selected player, checkpoint, pause, pending step, and
+deferred restore. The original game behavior resumes. A match hook advances the
+lifecycle epoch; expected identities are copied for an operation so callback
+reentry cannot silently reuse a changed session. Foreground focus is also
+required for hotkey commands.
+
+These checks implement a strict replay boundary, but depend on the profiled
+ABI. They are not an established guarantee for an untested executable. The hash
+catalog remains empty until controlled game tests establish that exact build's
+replay behavior and exclusion of live play.
 
 ## Session and checkpoint ownership
 
-A `SessionContext` identifies the battle object, engine, replay manager,
+A `SessionContext` identifies the battle object, engine, replay peer storage,
 rollback owner, and round. Changing any identity discards the portable
 checkpoint, input selection, pause, and pending step. Leaving replay or observing
 a new match also invalidates the session. This protects against restoring a
@@ -135,6 +167,7 @@ An installation manifest records only the files installed by this tool and
 their hashes. Uninstallation removes unchanged owned files and preserves an
 existing loader, other mods, changed files, and logs.
 
-The INI and log live beside the ASI. `Enable=0` prevents hooks on the next launch.
-The plugin remains loaded until process exit; hot unloading is unsupported.
-Close GGST before installation, replacement, disabling, or removal.
+The INI and log live beside the ASI. `Enable=0` disables initialization on the next
+launch; configuration cannot approve a build or unlock hooks. The plugin remains
+loaded until process exit, including when it rejects an executable. Hot unloading
+is unsupported. Close GGST before installation, replacement, disabling, or removal.
