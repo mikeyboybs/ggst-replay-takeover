@@ -2,6 +2,7 @@
 # Self-contained fixture checks: no game, loader download, administrator access, or Pester required.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'PeFixtures.ps1')
 $repo = Split-Path -Parent $PSScriptRoot
 $install = Join-Path $repo 'scripts\Install.ps1'
 $uninstall = Join-Path $repo 'scripts\Uninstall.ps1'
@@ -37,7 +38,7 @@ function New-Fixture([string]$Name) {
     $bin = Join-Path $game 'RED\Binaries\Win64'
     $package = Join-Path $base 'package'
     New-Item -ItemType Directory -Path $bin, (Join-Path $package 'config') | Out-Null
-    Set-Content -LiteralPath (Join-Path $bin 'GGST-Win64-Shipping.exe') -Value 'test fixture'
+    Write-TestPe -Path (Join-Path $bin 'GGST-Win64-Shipping.exe') -Imports @('dinput8.dll')
     Write-FakePe (Join-Path $package 'GGSTReplayTakeover.asi')
     Copy-Item -LiteralPath (Join-Path $repo 'config\GGSTReplayTakeover.ini.example') -Destination (Join-Path $package 'config\GGSTReplayTakeover.ini.example')
     $loader = Join-Path $base 'dinput8.dll'
@@ -100,7 +101,32 @@ try {
     Assert-Throws { & $uninstall -GameDirectory $fixture.Game } 'Invalid or repeated manifest'
     Assert-True (Test-Path -LiteralPath (Join-Path $fixture.Bin 'scripts\GGSTReplayTakeover.asi')) 'Invalid manifest must not delete the native mod.'
 
-    Write-Output 'Passed 6 installer scenarios: missing loader, existing loader/idempotence/changed config, owned loader, unmanaged mod, wrong architecture, invalid manifest.'
+    $fixture = New-Fixture 'version-import-only'
+    Write-TestPe -Path (Join-Path $fixture.Bin 'GGST-Win64-Shipping.exe') -Imports @('version.dll')
+    & $install -GameDirectory $fixture.Game -PackageDirectory $fixture.Package -LoaderPath $fixture.Loader
+    Assert-True (Test-Path -LiteralPath (Join-Path $fixture.Bin 'version.dll')) 'Installer must choose an actually imported loader name.'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.Bin 'dinput8.dll'))) 'Installer must not place an unused dinput8 proxy.'
+    & $install -GameDirectory $fixture.Game -PackageDirectory $fixture.Package -LoaderPath $fixture.Loader
+    & $uninstall -GameDirectory $fixture.Game
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.Bin 'version.dll'))) 'Updated uninstaller must remove the unchanged owned alias.'
+
+    $fixture = New-Fixture 'explicit-unused-name'
+    Write-TestPe -Path (Join-Path $fixture.Bin 'GGST-Win64-Shipping.exe') -Imports @('winmm.dll')
+    Assert-Throws { & $install -GameDirectory $fixture.Game -PackageDirectory $fixture.Package -LoaderPath $fixture.Loader -LoaderName dinput8.dll } 'does not directly import'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.Bin 'scripts'))) 'Unused explicit loader name must not copy files.'
+
+    $fixture = New-Fixture 'no-supported-import'
+    Write-TestPe -Path (Join-Path $fixture.Bin 'GGST-Win64-Shipping.exe') -Imports @('kernel32.dll')
+    Assert-Throws { & $install -GameDirectory $fixture.Game -PackageDirectory $fixture.Package -LoaderPath $fixture.Loader } 'No supported ASI loader name'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.Bin 'scripts'))) 'Unsupported executable must fail before copying.'
+
+    $fixture = New-Fixture 'unused-external-proxy'
+    Write-TestPe -Path (Join-Path $fixture.Bin 'GGST-Win64-Shipping.exe') -Imports @('version.dll')
+    Copy-Item -LiteralPath $fixture.Loader -Destination (Join-Path $fixture.Bin 'dinput8.dll')
+    Assert-Throws { & $install -GameDirectory $fixture.Game -PackageDirectory $fixture.Package -LoaderPath $fixture.Loader } 'imported proxy DLL already exists'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $fixture.Bin 'version.dll'))) 'Unknown pre-existing proxy must not be bypassed with a second loader.'
+
+    Write-Output 'Passed 10 installer scenarios including actual-import selection, unused-name rejection, and alias ownership.'
 }
 finally {
     # This directory was created by this invocation exclusively for synthetic fixtures.

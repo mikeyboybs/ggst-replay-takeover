@@ -24,7 +24,7 @@ $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
 if ($manifest.SchemaVersion -ne 1 -or $manifest.InstallDirectory -ne $bin) {
     throw 'The installation manifest does not match this game directory. No files were removed.'
 }
-$allowed = @('scripts\GGSTReplayTakeover.asi', 'scripts\GGSTReplayTakeover.ini', 'dinput8.dll')
+$allowed = @('scripts\GGSTReplayTakeover.asi', 'scripts\GGSTReplayTakeover.ini', 'version.dll', 'winmm.dll', 'winhttp.dll', 'xinput1_3.dll', 'xinput1_4.dll', 'xinput9_1_0.dll', 'dsound.dll', 'dxgi.dll', 'd3d11.dll', 'd3d9.dll', 'dinput8.dll')
 $seen = @{}
 $targets = @()
 foreach ($entry in $manifest.Files) {

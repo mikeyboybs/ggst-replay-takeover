@@ -71,11 +71,21 @@ cmake -S . -B build -A x64 -DTAKEOVER_BUILD_NATIVE=ON -DBUILD_TESTING=ON
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 powershell -NoProfile -File tests/installer_tests.ps1
+powershell -NoProfile -File tests/pe_import_tests.ps1
+powershell -NoProfile -File tests/loader_repair_tests.ps1
 ```
 
-The six installer fixture scenarios exercise missing/existing/owned loader cases,
+The installer fixture scenarios exercise missing/existing/owned loader cases,
 idempotence, changed configuration, unmanaged-file collisions, architecture
 rejection, and invalid manifests. They do not load a DLL or run GGST.
+
+Loader-selection fixtures also reproduce an executable that imports `version.dll`
+but not `dinput8.dll`, verify selection from direct imports, and reject unused
+explicit names, unsupported imports, and conflicting existing proxies. PE parser
+fixtures cover normal and delay tables, bounded RVA mapping and malformed input.
+Repair fixtures exercise owned-loader migration, manifest preservation,
+idempotence, collisions and modified/unowned file rejection. These are synthetic
+installation checks; they do not establish actual GGST loader startup.
 
 The Windows-only `native_lock` fixture loads the actual ASI into a test process
 named `GGST-Win64-Shipping.exe`. It checks that a real executable hash is logged

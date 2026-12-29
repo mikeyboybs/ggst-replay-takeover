@@ -45,13 +45,31 @@ The log beside the installed ASI records executable approval or rejection and in
    .\scripts\Install.ps1 -GameDirectory 'C:\Program Files (x86)\Steam\steamapps\common\GUILTY GEAR STRIVE' -LoaderPath 'C:\Downloads\UAL-x64\dinput8.dll'
    ```
 
-The installer accepts the Steam game root or `RED\Binaries\Win64`. It installs the mod under `RED\Binaries\Win64\scripts` and records ownership hashes. If PowerShell blocks a downloaded script, inspect it and use `Unblock-File` for the reviewed scripts according to your local policy.
+The installer accepts the Steam game root or `RED\Binaries\Win64`. It reads the executable's direct PE imports and names the supplied loader after a supported library the game actually imports. It no longer assumes `dinput8.dll` will load. The ASI and configuration go under `RED\Binaries\Win64\scripts`; ownership hashes cover the selected loader as well. If PowerShell blocks a downloaded script, inspect it and use `Unblock-File` for the reviewed scripts according to your local policy.
 
 Installing the current build checks loading and hash diagnostics only; the empty approval catalog keeps every game executable inactive.
 
-If you already have **Ultimate ASI Loader x64** installed as `dinput8.dll`, omit `-LoaderPath` and explicitly pass `-UseExistingAsiLoader`. Do not use that flag for an arbitrary DLL: an x64 PE check does not identify its loader implementation. Leave Ultimate ASI Loader's default `DontLoadFromDllMain=1` enabled; this plugin initializes through its `InitializeASI` callback.
+If you already have **Ultimate ASI Loader x64** installed under a supported name imported by this game, omit `-LoaderPath` and explicitly pass `-UseExistingAsiLoader`. When needed, `-LoaderName version.dll` (or another supported imported name) selects it explicitly. Do not use that flag for an arbitrary DLL: an x64 PE check does not identify its loader implementation. Leave Ultimate ASI Loader's default `DontLoadFromDllMain=1` enabled; this plugin initializes through its `InitializeASI` callback.
 
-UE4SS and the reference frame-viewer/takeover mod are not dependencies. Do not enable another replay takeover or a mod that hooks the same game functions alongside this one. The installer refuses to replace an existing unmanaged DLL or configuration. It does not automatically migrate other mod loaders.
+UE4SS and the reference frame-viewer/takeover mod are not dependencies. Do not enable another replay takeover or a mod that hooks the same game functions alongside this one. The installer refuses to replace an existing unmanaged DLL or configuration. It does not automatically migrate other mod loaders. An executable import establishes a loader-name candidate; only an actual startup log or readable process module list establishes that the loader ran.
+
+### Existing installation has no startup log
+
+Earlier installers always used `dinput8.dll`. A reported GGST installation did not load that library, so no plugin startup log appeared. Close GGST and run the updated repair tool:
+
+```powershell
+.\scripts\Repair-Loader.ps1 -GameDirectory 'G:\SteamLibrary\steamapps\common\GUILTY GEAR STRIVE'
+```
+
+It reads the actual executable imports, renames only the single unchanged loader owned by the existing installation manifest, and updates that manifest. It refuses collisions, modified files, unknown/unowned loaders, and unsupported import layouts. The ASI, configuration, executable and native verification catalog are unchanged. Use the updated uninstaller after repair, since older scripts only recognize `dinput8.dll` ownership.
+
+For read-only file/import/hash/runtime diagnostics, run:
+
+```powershell
+.\scripts\Diagnose.ps1 -GameDirectory 'G:\SteamLibrary\steamapps\common\GUILTY GEAR STRIVE'
+```
+
+Keep GGST at its main menu to inspect loaded modules. If process details cannot be read, the report says runtime status is unknown; it does not interpret an unreadable module list as proof of a missing loader.
 
 `Enable=0` in `scripts\GGSTReplayTakeover.ini` disables initialization on the next launch. Configuration cannot approve an executable or unlock hooks. To uninstall, close GGST and run:
 
