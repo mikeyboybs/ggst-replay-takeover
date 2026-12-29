@@ -1,36 +1,43 @@
 # GGST Replay Takeover
 
-An experimental native replay practice tool for **Guilty Gear Strive on Windows Steam**. Its intended replay workflow is to save a position, control either player with normal game bindings, and retry. Pause and single-frame advance are also implemented.
+An experimental native replay practice tool for **Guilty Gear Strive on Windows Steam**. Version **0.3.0** implements a keyboard **B** toggle: arm takeover, return the assigned controller to neutral, then make a movement or attack to save the replay position and take control of that controller's assigned player. Retry, pause, and single-frame advance are also implemented in source.
 
 **The distributed build is intentionally inactive.** Its exact executable SHA-256 approval catalog, `approved_builds()`, is empty. The ASI can load and log the executable hash, but it refuses to install any hooks for an unapproved executable. No INI setting bypasses this lock.
 
-**Version 0.2.0 replaces the earlier 0.1 artifacts for this requirement.** Do not use a 0.1 download when strict replay-only behavior is required; those artifacts predate the executable lock and replay-permit hardening.
+**Version 0.3.0 replaces the earlier control workflow.** Version 0.2.0 also has the executable lock; its controls required manual player selection. Historical 0.1 artifacts predate the lock and replay-permit hardening and must not be used for the strict replay-only requirement.
 
 **Replay only is a hard requirement.** Online matches, local live matches, training, menus, and unknown states must receive the game's original behavior. An approved executable would still need a fresh replay permit for every operation: matching world and battle identities, replay mode, a known false network flag, the active replay manager, and both active input streams positively reading replay data. Losing that permit clears takeover, pause, bookmarks, and queued work.
 
 The candidate ABI targets the **Ragna patch / Steam build 27060441**, using [StriveFrameViewer v1.15](https://github.com/Sevoii/StriveFrameViewer/releases/tag/v1.15) layout facts and replay-input bindings researched from [WistfulHopes' replay-0.2.5 release](https://github.com/WistfulHopes/UE4SSMods/releases/tag/replay-0.2.5). That combination and its exclusion of live play have **not** been validated in GGST. Source inspection, signatures, compilation, and synthetic tests cannot establish that guarantee on an actual game build.
 
-## Controls after executable approval
+## Automatic takeover after executable approval
 
-These controls have no effect in the current locked build. After an executable passes the [game acceptance tests](docs/TESTING.md) and is admitted to the catalog, they apply only while an eligible replay is open and the game is focused.
+These controls have no effect in the current locked build. After an executable passes the [game acceptance tests](docs/TESTING.md) and is admitted with verified controller-assignment fields, they apply only while an eligible replay is open and the game is focused.
+
+Press keyboard **B** once to arm takeover. Release B and every held movement or attack, then make a new movement or attack on the main active controller. That first mapped battle input captures the bookmark and selects the player explicitly assigned to that controller. Holding B, holding a direction before arming, or mapping B to an attack cannot start takeover without that release and neutral interval. Start and Select do not trigger takeover.
+
+The tool reads the game's main controller and explicit P1/P2 assignments. Controller 0 may belong to P2 and controller 3 to P1; controller number and stage position never choose the player. An unreadable, missing, or ambiguous assignment prevents automatic takeover. The required assignment-field offsets are currently unknown and are not guessed. Even a future approved executable remains inactive without its verified assignment layout.
 
 | Key | Action |
 | --- | --- |
-| F3 | Pause / resume simulation |
-| F4 | Advance one simulation frame while paused |
-| F6 | Save a bookmark before takeover (use F10 before replacing it) |
-| F7 | Take over P1 after saving |
-| F8 | Take over P2 after saving |
-| F9 | Retry the bookmark, keeping your selected player |
-| F10 | Restore the bookmark and return control to the replay |
+| B | Toggle automatic takeover on/off |
+| F3 | Pause / resume while takeover is enabled |
+| F4 | Advance one frame while enabled and paused |
+| F6 | Save an optional bookmark while armed, before controlling a player |
+| F9 | Retry the current bookmark, keeping the assigned player during takeover |
+| F10 | Disable takeover; the same stop operation as B off |
 
-Your main controller supplies live input using the game's own button mapping. Retry restores the simulation and all six replay reader positions. Bookmarks are process-local and expire on a replay, match, or round change. One bookmark is available; there is no arbitrary seeking or disk save-state support. Controls are fixed in this first version.
+F7/F8 no longer select a player. The game's controller assignment selects the side automatically. F3/F4/F6/F9 do nothing while the toggle is off; F6 is rejected during active takeover. The first automatic input captures its own bookmark even if F6 saved one while armed. Starting automatic control resumes a paused replay.
+
+Press B again, or F10, to stop. During active takeover, live input stops immediately and bookmark restoration waits for the safe replay-update boundary. The tool then turns fully off and clears pause and the bookmark. Turning off while merely armed clears that state without restoring the engine. Focus, device, or assignment loss during active takeover also requests this stop. If the replay context is lost, pending work is discarded without restoring an old context or transferring control to another player.
+
+Live input uses the game's own button mapping. F9 restores the simulation and all six replay reader positions while retaining the assigned side, so the same controller can make the next attempt. Bookmarks are process-local and expire on a replay, match, or round change. One bookmark is available; there is no arbitrary seeking or disk save-state support. Controls are fixed.
 
 The log beside the installed ASI records executable approval or rejection and initialization diagnostics. An admitted build also records context and command outcomes. There is no in-game overlay. A startup log does not mean hooks were installed or a bookmark was saved.
 
 ## Windows installation
 
-1. Download the **0.2.0** `GGSTReplayTakeover-windows-x64` artifact from a successful [Build and test workflow](https://github.com/mikeyboybs/ggst-replay-takeover/actions/workflows/build.yml) and extract the outer artifact ZIP, then the contained release ZIP. Check the version; earlier 0.1 artifacts remain historical builds.
+1. Download the **0.3.0** `GGSTReplayTakeover-windows-x64` artifact from a successful [Build and test workflow](https://github.com/mikeyboybs/ggst-replay-takeover/actions/workflows/build.yml) and extract the outer artifact ZIP, then the contained release ZIP. Check the version and its locked status.
 2. Download the **x64 dinput8** build of [Ultimate ASI Loader](https://github.com/ThirteenAG/Ultimate-ASI-Loader/releases). Extract its `dinput8.dll`. This loader is an external dependency; it is not bundled.
 3. Close GGST. In PowerShell, from the extracted release directory, run:
 
@@ -64,7 +71,7 @@ cmake --build build --config Release --parallel
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-The plugin is `build\Release\GGSTReplayTakeover.asi`. CMake fetches the pinned MinHook 1.3.4 source. Linux can build the portable controller and signature tests without fetching a Windows dependency:
+The plugin is `build\Release\GGSTReplayTakeover.asi`. CMake fetches the pinned MinHook 1.3.4 source. Linux can build the portable session, automatic takeover, assignment, and guard tests without fetching a Windows dependency:
 
 ```sh
 cmake -S . -B build -DTAKEOVER_BUILD_NATIVE=OFF
@@ -78,6 +85,6 @@ The Windows CI package also contains the installer, configuration, and license n
 
 Executable approval precedes hook installation. For an admitted executable, required signatures must resolve uniquely, relative references and memory ranges must validate, and paired fresh replay-state observations must agree before an operation proceeds. Guards run again after game callbacks; nested callbacks pass through without starting another mod operation. A lost or uncertain context cancels pending work and returns control to the original game functions.
 
-The save-function signature includes the candidate `0x8760` slot stride, rejecting the older GGST 2.00 `0x8740` layout. This is one ABI check, not proof of compatibility. The approval catalog remains empty until exact-executable replay behavior and negative tests for local live, online, training, and transitions are recorded and reviewed.
+The save-function signature includes the candidate `0x8760` slot stride, rejecting the older GGST 2.00 `0x8740` layout. This is one ABI check, not proof of compatibility. The approval catalog remains empty until exact-executable replay behavior, controller assignment fields, and negative tests for local live, online, training, and transitions are recorded and reviewed. No configuration can supply assignment offsets or bypass admission.
 
 Inspired by [WistfulHopes/UE4SSMods](https://github.com/WistfulHopes/UE4SSMods) and its Strive frame viewer lineage. This repository contains an original controller and native adapter, not a redistributed upstream mod. See [third-party notices](THIRD_PARTY_NOTICES.md). This project is unofficial and is not affiliated with Arc System Works.

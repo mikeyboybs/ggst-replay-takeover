@@ -76,6 +76,10 @@ void production_lock_cases() {
     check(!takeover::is_verified_build(other_digest), "production gate rejects another well-formed digest");
     check(!takeover::is_verified_build(""), "production gate rejects missing executable hash");
     check(!takeover::is_verified_build("27060441"), "Steam build number cannot unlock the production gate");
+    check(!takeover::verified_build_for(fixture_digest), "native profile lookup cannot authorize a synthetic executable");
+    check(!takeover::verified_build_for(other_digest), "native profile lookup remains closed for any unknown hash");
+    check(!takeover::verified_build_for(""), "missing digest cannot supply controller assignment metadata");
+    check(!takeover::verified_build_for("27060441"), "build label cannot supply controller assignment metadata");
 }
 
 }  // namespace

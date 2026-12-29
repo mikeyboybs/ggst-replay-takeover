@@ -1,6 +1,11 @@
-; GGST Replay Takeover. Read next to GGSTReplayTakeover.asi.
+; GGST Replay Takeover 0.3.0. Read next to GGSTReplayTakeover.asi.
 ; Ragna / Steam build 27060441 candidate: actual game validation is pending.
 ; No executable builds are approved yet. Enable cannot override the native lock.
-; Hotkeys: F3 pause, F4 single frame, F6 save, F7 P1, F8 P2, F9 retry, F10 release.
+; Controls are inactive while the approved executable catalog is empty.
+; Controller-assignment field offsets are unverified; no override exists.
+; After approval: keyboard B toggles automatic takeover. Release B and return
+; the assigned controller to neutral; the next movement/attack starts takeover.
+; F3 pause, F4 single frame, F6 optional save, F9 retry: only while enabled.
+; F10 disables/restores like B off. F7/F8 no longer select a player.
 [General]
 Enable=1

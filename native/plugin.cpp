@@ -5,6 +5,8 @@
 #include "takeover/session.hpp"
 #include "takeover/replay_guard.hpp"
 #include "takeover/verified_build.hpp"
+#include "takeover/auto_takeover.hpp"
+#include "takeover/controller_assignment.hpp"
 #include "executable_hash.hpp"
 #include "profile.hpp"
 
@@ -20,6 +22,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -40,8 +43,12 @@ std::atomic<std::uint64_t> match_epoch{};
 std::atomic<DWORD> owner_thread{};
 bool tick_allowed = true;
 unsigned mutation_depth{}; // owner thread only
-struct PendingRestore { takeover::Command command; std::uint64_t revision; };
+struct PendingRestore { takeover::Command command; std::uint64_t revision; bool disable_after{}; };
 std::optional<PendingRestore> pending_restore;
+takeover::AutoTakeover automatic;
+struct CachedInput { takeover::AssignedController controller; std::uint16_t flags; std::uint64_t revision; };
+std::optional<CachedInput> cached_input;
+std::optional<takeover::ControllerAssignmentLayout> assignment_layout;
 BattleFn original_battle{};
 ObjectFn original_match{}, original_system{}, original_replay{};
 InputFn original_input{};
@@ -367,6 +374,8 @@ takeover::Session session{backend};
 takeover::ReplayGuard replay_guard{session};
 
 void invalidate_replay() {
+    automatic.cancel();
+    cached_input.reset();
     replay_guard.reset();
     pending_restore.reset();
     tick_allowed = true;
@@ -401,28 +410,146 @@ void report(takeover::Command command) {
         " paused=" + (session.paused() ? "yes" : "no"));
 }
 
+bool game_focused() {
+    DWORD process{};
+    GetWindowThreadProcessId(GetForegroundWindow(), &process);
+    return process == GetCurrentProcessId();
+}
+
+std::optional<takeover::AssignedController> controller_assignment_once() {
+    if (!assignment_layout || !replay_guard.evidence()) return std::nullopt;
+    const auto common = replay_guard.evidence()->common;
+    const auto pad = read<std::uint8_t>(common + profile::common_pad);
+    if (!pad || *pad >= 4) return std::nullopt;
+    std::array<std::optional<takeover::ControllerBinding>, 2> bindings;
+    for (std::size_t side = 0; side < bindings.size(); ++side) {
+        const auto assigned = read<std::uint8_t>(common + assignment_layout->assigned_offsets[side]);
+        std::optional<std::uint32_t> assigned_pad;
+        if (assignment_layout->pad_width == takeover::AssignmentPadWidth::Byte)
+            assigned_pad = read<std::uint8_t>(common + assignment_layout->pad_offsets[side]);
+        else if (assignment_layout->pad_width == takeover::AssignmentPadWidth::Dword)
+            assigned_pad = read<std::uint32_t>(common + assignment_layout->pad_offsets[side]);
+        if (!assigned || *assigned > 1 || !assigned_pad || (*assigned && *assigned_pad >= 4))
+            return std::nullopt;
+        bindings[side] = takeover::ControllerBinding{static_cast<std::uint8_t>(*assigned_pad), *assigned != 0};
+    }
+    const auto side = takeover::resolve_assigned_side(*pad, bindings);
+    const auto device = read<Address>(system_object.load() + profile::system_pads + *pad * sizeof(Address));
+    if (!side || !device || !accessible(*device + profile::pad_keys, sizeof(std::uint32_t))) return std::nullopt;
+    return takeover::AssignedController{*device, *pad, *side};
+}
+
+std::optional<takeover::AssignedController> assigned_controller() {
+    if (!eligible()) return std::nullopt;
+    const auto before = controller_assignment_once();
+    const auto after = controller_assignment_once();
+    if (before != after || !eligible()) return std::nullopt;
+    return before;
+}
+
+std::optional<std::uint16_t> live_battle_flags(const takeover::AssignedController& controller) {
+    if (!eligible() || assigned_controller() != controller) return std::nullopt;
+    const auto keys = read<std::uint32_t>(controller.device_identity + profile::pad_keys);
+    const auto old_mapping = read<std::uint8_t>(battle_mapping_flag);
+    // Start/Select and menu navigation must not start a takeover. Let the user
+    // return to neutral rather than treating a menu-only sample as gameplay.
+    if (!keys || !old_mapping || *old_mapping > 1 || (*keys & 0x00C00000U) != 0) return std::nullopt;
+    std::uint16_t mapped{};
+    bool restored = false;
+    {
+        const EngineMutation mutation;
+        if (!write(battle_mapping_flag, std::uint8_t{1})) return std::nullopt;
+        mapped = map_keys(controller.pad, *keys & 0x003FFFFFU, false);
+        restored = write(battle_mapping_flag, *old_mapping);
+    }
+    if (!restored || !eligible()) { invalidate_replay(); return std::nullopt; }
+    if (assigned_controller() != controller) return std::nullopt;
+    return static_cast<std::uint16_t>(mapped & 0x7FFFU);
+}
+
+void apply_auto_action(const takeover::AutoAction& action) {
+    if (action.kind == takeover::AutoActionKind::Stop) {
+        cached_input.reset();
+        // Keep the checkpoint only long enough to restore original playback.
+        // Stop never changes the selected side or accepts further live input.
+        if (eligible() && session.has_checkpoint()) {
+            pending_restore = PendingRestore{takeover::Command::Release, replay_guard.revision(), true};
+        } else invalidate_replay();
+        return;
+    }
+    if (action.kind != takeover::AutoActionKind::Start || !action.controller) return;
+    const auto controller = *action.controller;
+    if (!eligible() || assigned_controller() != controller) { invalidate_replay(); return; }
+    const auto revision = replay_guard.revision();
+    // Capture at the first input, rather than when B was pressed, so retries
+    // restart at the exact takeover boundary.
+    report(takeover::Command::Save);
+    if (!eligible() || replay_guard.revision() != revision || !session.has_checkpoint() ||
+        assigned_controller() != controller) {
+        invalidate_replay();
+        return;
+    }
+    report(controller.side == takeover::Player::P1 ? takeover::Command::P1 : takeover::Command::P2);
+    if (session.paused()) report(takeover::Command::Pause);
+    const bool started = eligible() && replay_guard.revision() == revision && session.selected() == controller.side &&
+                         assigned_controller() == controller;
+    automatic.complete_start(started);
+    if (!started) invalidate_replay();
+}
+
+void poll_automatic() {
+    cached_input.reset();
+    const auto before_phase = automatic.phase();
+    takeover::AutoSample sample;
+    sample.b_down = (GetAsyncKeyState('B') & 0x8000) != 0;
+    sample.focused = game_focused();
+    sample.replay_allowed = eligible();
+    sample.replay_revision = replay_guard.revision();
+    if (sample.replay_allowed && sample.focused) {
+        sample.controller = assigned_controller();
+        // B edges only change the switch. Never call the game's mapper while
+        // Off/Stopping or while B itself could be mapped as an attack.
+        if (sample.controller && automatic.enabled() && !sample.b_down)
+            sample.battle_flags = live_battle_flags(*sample.controller);
+    }
+    sample.replay_allowed = eligible();
+    sample.replay_revision = replay_guard.revision();
+    const auto action = automatic.sample(sample);
+    apply_auto_action(action);
+    if (automatic.phase() == takeover::AutoPhase::Off && before_phase != takeover::AutoPhase::Off &&
+        action.kind == takeover::AutoActionKind::None) invalidate_replay();
+    if (automatic.phase() == takeover::AutoPhase::Active && sample.controller && sample.battle_flags &&
+        eligible() && assigned_controller() == sample.controller)
+        cached_input = CachedInput{*sample.controller, *sample.battle_flags, replay_guard.revision()};
+}
+
 void poll_hotkeys() {
-    static constexpr std::array<int, 8> keys{VK_F10, VK_F9, VK_F6, VK_F7, VK_F8, VK_F3, VK_F4, 0};
-    static constexpr std::array<takeover::Command, 7> commands{
+    static constexpr std::array<int, 5> keys{VK_F10, VK_F9, VK_F6, VK_F3, VK_F4};
+    static constexpr std::array<takeover::Command, 5> commands{
         takeover::Command::Release, takeover::Command::Retry, takeover::Command::Save,
-        takeover::Command::P1, takeover::Command::P2, takeover::Command::Pause, takeover::Command::Step};
-    static std::array<bool, 7> previous{};
-    DWORD foreground_process{};
-    GetWindowThreadProcessId(GetForegroundWindow(), &foreground_process);
-    const bool focused = foreground_process == GetCurrentProcessId();
+        takeover::Command::Pause, takeover::Command::Step};
+    static std::array<bool, 5> previous{};
+    const bool focused = game_focused();
     bool handled = false;
     for (std::size_t i = 0; i < previous.size(); ++i) {
         const bool down = (GetAsyncKeyState(keys[i]) & 0x8000) != 0;
         const bool pressed = down && !previous[i];
         previous[i] = down;
-        if (!pressed || !focused || handled || !eligible()) continue;
+        if (!pressed || !focused || handled || !eligible() || !automatic.enabled() ||
+            automatic.phase() == takeover::AutoPhase::Stopping) continue;
         handled = true;
+        if (commands[i] == takeover::Command::Release) {
+            const auto action = automatic.request_stop();
+            apply_auto_action(action);
+            if (automatic.phase() == takeover::AutoPhase::Off) invalidate_replay();
+            continue;
+        }
         if (commands[i] == takeover::Command::Save && session.selected() != takeover::Player::None) {
             log("F6 rejected during takeover; F10 restores and releases before replacing a bookmark");
             continue;
         }
         if ((commands[i] == takeover::Command::Retry || commands[i] == takeover::Command::Release) &&
-            session.has_checkpoint()) pending_restore = PendingRestore{commands[i], replay_guard.revision()};
+            session.has_checkpoint()) pending_restore = PendingRestore{commands[i], replay_guard.revision(), false};
         else report(commands[i]);
     }
 }
@@ -436,11 +563,14 @@ void battle_hook(void* object, float delta) {
     const bool was_admitted = replay_guard.evidence().has_value();
     const bool admitted = replay_guard.refresh(observations.before, observations.after);
     if (revision != replay_guard.revision()) {
+        automatic.cancel();
+        cached_input.reset();
         pending_restore.reset();
         tick_allowed = true;
         if (admitted || was_admitted)
-            log(admitted ? "Replay permit ready; F6 saves a bookmark" : "Replay permit lost; all takeover state discarded");
+            log(admitted ? "Replay permit ready; B arms automatic takeover" : "Replay permit lost; all takeover state discarded");
     }
+    poll_automatic();
     poll_hotkeys();
     if (!eligible()) { original_battle(object, delta); return; }
     const auto decision = observe_twice(reinterpret_cast<Address>(object));
@@ -465,7 +595,7 @@ void system_hook(void* object) {
 }
 
 void input_hook(void* analyzer, std::uint16_t replay_input) {
-    if (!eligible() || session.selected() == takeover::Player::None) {
+    if (!eligible() || automatic.phase() != takeover::AutoPhase::Active || session.selected() == takeover::Player::None) {
         original_input(analyzer, replay_input);
         return;
     }
@@ -475,36 +605,22 @@ void input_hook(void* analyzer, std::uint16_t replay_input) {
         original_input(analyzer, replay_input);
         return;
     }
-    const auto common = replay_guard.evidence()->common;
-    auto pad = read<std::uint8_t>(common + profile::common_pad);
-    auto controller = pad && *pad < 4 ? read<Address>(system_object.load() + profile::system_pads + *pad * sizeof(Address)) : std::nullopt;
-    auto keys = controller ? read<std::uint32_t>(*controller + profile::pad_keys) : std::nullopt;
-    auto old_mapping = read<std::uint8_t>(battle_mapping_flag);
-    if (!keys || !pad || !old_mapping || !eligible()) {
-        invalidate_replay();
-        log("Input mapping unavailable; takeover discarded");
+    if (!cached_input) {
+        apply_auto_action(automatic.request_stop());
         original_input(analyzer, replay_input);
         return;
     }
-    std::uint16_t live_input{};
-    bool mapping_restored = false;
-    {
-        const EngineMutation mutation;
-        if (!write(battle_mapping_flag, std::uint8_t{1})) {
-            invalidate_replay();
-            original_input(analyzer, replay_input);
-            return;
-        }
-        live_input = map_keys(*pad, *keys, false);
-        // Cleanup the temporary flag even if mapping changed the game context.
-        mapping_restored = write(battle_mapping_flag, *old_mapping);
-    }
-    if (!mapping_restored || !eligible()) {
-        invalidate_replay();
-        log("Replay permit revoked or input-mapping cleanup failed; original input retained");
+    // Assignment validation may revoke the permit and clear the global cache.
+    // Own a value copy before making any such call.
+    const auto input = *cached_input;
+    if (input.revision != replay_guard.revision() || input.controller.side != session.selected() ||
+        !game_focused() || assigned_controller() != input.controller) {
+        apply_auto_action(automatic.request_stop());
         original_input(analyzer, replay_input);
         return;
     }
+    const auto live_input = input.flags;
+    if (!eligible()) { original_input(analyzer, replay_input); return; }
     original_input(analyzer, live_input);
 }
 
@@ -521,7 +637,13 @@ void replay_hook(void* object) {
     if (pending_restore) {
         const auto command = *pending_restore;
         pending_restore.reset();
-        if (command.revision == replay_guard.revision()) report(command.command);
+        if (command.revision == replay_guard.revision()) {
+            report(command.command);
+            if (command.disable_after) {
+                automatic.complete_stop();
+                invalidate_replay();
+            }
+        }
     }
 }
 
@@ -542,12 +664,40 @@ void install() {
         return;
     }
     try {
-        log("Starting 0.2.0 replay-only plugin; profile=" + std::string(profile::name));
+        log("Starting 0.3.0 replay-only plugin; profile=" + std::string(profile::name));
         const auto digest = takeover::hash_running_executable();
-        if (!digest || !takeover::is_verified_build(*digest)) {
+        const auto verified = digest ? takeover::verified_build_for(*digest) : std::nullopt;
+        if (!verified) {
             log("Native runtime locked: executable has no verified replay-to-live exclusion evidence. SHA256=" + digest.value_or("unavailable"));
             return;
         }
+        assignment_layout = verified->controller_assignment;
+        if (!assignment_layout) {
+            log("Native runtime locked: verified controller-side assignment layout is unavailable");
+            return;
+        }
+        const auto width = static_cast<std::size_t>(assignment_layout->pad_width);
+        if ((width != 1 && width != 4) || assignment_layout->pad_offsets[0] == assignment_layout->pad_offsets[1] ||
+            assignment_layout->assigned_offsets[0] == assignment_layout->assigned_offsets[1]) {
+            log("Native runtime locked: invalid controller assignment layout");
+            return;
+        }
+        for (std::size_t side = 0; side < 2; ++side)
+            if (assignment_layout->pad_offsets[side] == 0 || assignment_layout->pad_offsets[side] > 0x100000 ||
+                assignment_layout->assigned_offsets[side] == 0 || assignment_layout->assigned_offsets[side] > 0x100000) {
+                log("Native runtime locked: invalid controller assignment field offset");
+                return;
+            }
+        const std::array<std::pair<std::size_t, std::size_t>, 4> fields{{
+            {assignment_layout->pad_offsets[0], width}, {assignment_layout->pad_offsets[1], width},
+            {assignment_layout->assigned_offsets[0], 1}, {assignment_layout->assigned_offsets[1], 1}}};
+        for (std::size_t i = 0; i < fields.size(); ++i)
+            for (std::size_t j = i + 1; j < fields.size(); ++j)
+                if (fields[i].first < fields[j].first + fields[j].second &&
+                    fields[j].first < fields[i].first + fields[i].second) {
+                    log("Native runtime locked: overlapping controller assignment fields");
+                    return;
+                }
         const Image image;
         const Address battle = image.find("battle", profile::battle);
         const Address match = image.find("match", profile::match);

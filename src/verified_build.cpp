@@ -32,4 +32,11 @@ bool is_verified_build(std::string_view digest) noexcept {
     return matches_verified_build(digest, approved_builds());
 }
 
+std::optional<VerifiedBuild> verified_build_for(std::string_view digest) noexcept {
+    if (!canonical_digest(digest)) return std::nullopt;
+    for (const auto& build : approved_builds())
+        if (canonical_digest(build.sha256) && digest == build.sha256) return build;
+    return std::nullopt;
+}
+
 }  // namespace takeover
